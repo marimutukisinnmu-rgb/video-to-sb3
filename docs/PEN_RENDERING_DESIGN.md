@@ -1,61 +1,74 @@
-# Pen描画エンジン設計
+# Native Scratch Pen-only rendering design
 
-## 目的
+## Goal
 
-- 1フレーム＝1コスチューム方式を動画プレイヤーの本命にしない。
-- 480×360の映像をPenレイヤーに描画する。
-- VTSB3本体はSB3へ埋め込まず、実行時に外部ファイルとして選択する。
-- 大きなScratchリストを作らず、30 FPSを目標にする。ただし実測前に30 FPSを保証しない。
+Build an SB3 that draws frames using only the official Scratch Pen extension blocks. The drawing path must not depend on TurboWarp custom JavaScript extensions, PenSkin internals, WebGL, Canvas, or browser APIs.
 
-## 採用する描画経路
+The existing TurboWarp extension and costume-per-frame builder are legacy paths and are not the implementation target.
 
-```text
-SB3（軽量なプレイヤー起動用）
-  └─ TurboWarp unsandboxed extension
-       ├─ VTSB3のヘッダー・フレーム索引を読む
-       ├─ 次フレームを順番にデコード（RLE / zlib / XOR）
-       ├─ CRC32を確認
-       ├─ RGB24 → 再利用RGBAバッファへ変換
-       ├─ PenSkinのテクスチャをフレーム単位で一括更新
-       └─ runtime.requestRedraw() を1回要求
+## Allowed drawing primitives
+
+- `pen_clear`
+- `pen_setPenColorToColor`
+- `pen_setPenSizeTo`
+- `pen_penDown`
+- `pen_penUp`
+- Standard motion blocks to position the drawing sprite
+
+A single hidden drawing sprite is sufficient. It does not need one costume per frame; its costume is not used as the video image.
+
+## First candidate: horizontal color spans
+
+1. Decode a VTSB3 frame during the offline build/preprocessing stage.
+2. Split each row independently into maximal runs of identical RGB pixels.
+3. For each row, position the pen cursor at the first pixel boundary.
+4. Set the pen color for a run, keep the pen down while moving across that run, then change color for the next run.
+5. Use pen size 1 for native-resolution spans.
+6. Wrap the synchronous frame-drawing procedure in a custom block with `warp=true` ("run without screen refresh").
+7. Yield between frames, not inside the warp drawing procedure.
+
+The span approach reduces drawing operations in flat regions. It does not guarantee acceptable performance for photographic frames where nearly every pixel has a different color.
+
+## Why the warp setting matters
+
+Warp prevents the Scratch VM from yielding for a screen refresh while the synchronous custom block is executing. It avoids rendering intermediate states of a partially drawn frame. It does not make each Pen operation free and does not remove the cost of setting colors and moving the pen.
+
+Do not put file waits, timers, asynchronous work, or the entire playback loop inside a warp procedure. Keep the warp section limited to drawing one frame.
+
+## Data path and unavoidable constraint
+
+The official Scratch Pen extension does not provide a block to open arbitrary local files. A standard Scratch project cannot directly open an external `.vtsb3` file at runtime.
+
+Therefore the final native-Pen SB3 must contain its video data inside the project (or receive it through a separately designed standard-Scratch-compatible input path). Embedding the current approximately 1.66 GB VTSB3 as-is is not practical.
+
+A separate Pen-oriented data format is required. It should be measured against:
+
+- encoded SB3 size,
+- number of horizontal spans per frame,
+- number of Pen block executions per frame,
+- decompression work required in Scratch blocks,
+- image quality after any optional quantization.
+
+The converter's VTSB3 defaults (480×360 at 30 FPS) remain unchanged. Any lossy conversion for the SB3 path must be explicit and separate from the VTSB3 source file.
+
+## Measurement before implementation
+
+Run:
+
+```powershell
+py tools/analyze_pen.py output.vtsb3
+py tools/analyze_pen.py output.vtsb3 --sample-every 1
 ```
 
-### データ保持
+The tool reports exact RGB horizontal run counts for sampled frames and estimates the minimum block work for the span approach. This is a workload estimate, not a playback benchmark.
 
-- フレーム全体をScratchリストへ格納しない。
-- VTSB3の索引はフレーム位置・Codec・サイズ・CRCなどの小さなメタデータだけを保持する。
-- XOR差分は直前フレームが必要なので、デコードは順序を維持する。
-- 再生中の先読みは1フレームだけに制限する。
-- RGB→RGBA変換用バッファはプレイヤー起動時に確保して再利用する。
+## Milestones
 
-### Pen描画
+1. Validate the serialized SB3 block graph with a tiny Pen-only test pattern.
+2. Verify actual Pen drawing and warp behavior in the official Scratch editor.
+3. Run the horizontal-span analyzer on real source video.
+4. Design and measure a compact Pen-oriented data format.
+5. Generate a native Pen-only SB3 and benchmark frame time on the Scratch VM.
+6. Optimize only after block counts and real playback timing are known.
 
-1. RGB24をRGBAへ変換する。アルファ値は255。
-2. VTSB3は上から下、WebGLテクスチャは下から上のため、変換時に行順を反転する。
-3. 1ピクセルずつScratchのPenブロックを呼ばず、PenSkinテクスチャへ1回の `texSubImage2D` で転送する。
-4. 転送後にレンダラーをdirtyにし、描画更新を1回要求する。
-
-480×360は1フレーム172,800ピクセル、30 FPSでは毎秒5,184,000ピクセルである。全ピクセルをScratchブロックやリストで処理する設計は採用しない。
-
-## 「画面を再描画せずに実行する」の扱い
-
-これはScratchの「ブロック定義（自分のブロック）」にあるwarp設定で、Scratchブロックを同期的にまとめて実行する場合に有効。
-
-今回の描画経路では、ピクセル単位の処理をScratchブロックへ展開せず、JavaScript側で1回のテクスチャ転送にまとめる。そのため、Pen描画ループにwarpを付ける構成にはしない。
-
-将来、Scratch側に同期的なバッチ処理用カスタムブロックを追加する場合は、その短い処理にwarpを設定する。一方、ファイル読み込み・デコード待ち・再生タイマーを含む処理全体をwarpにすると画面更新や操作応答を妨げるため、対象にしない。
-
-## 対応範囲と制約
-
-- 現段階はTurboWarp専用。unsandboxed extensionとPenSkin内部APIを使用する。
-- Scratch公式エディターではこの拡張方式を実行できない。
-- ステージは480×360。
-- SB3には動画データを埋め込まない。VTSB3ファイルは実行時に選択する。
-- 30 FPSは目標値であり、デコード・RGBA変換・GPU転送・ブラウザー描画を含む実測が必要。
-
-## 次の検証項目
-
-1. 小さな画像で色順・上下反転・Penレイヤー更新を確認する。
-2. TurboWarp実機で480×360の1フレーム表示を確認する。
-3. デコード時間、RGBA変換時間、GPU転送時間、フレーム全体の時間を別々に測定する。
-4. 30 FPSに届かない場合は、計測で最も時間を使う工程から最適化する。
+30 FPS is a target, not a current guarantee.
