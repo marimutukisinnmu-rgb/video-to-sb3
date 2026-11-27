@@ -51,10 +51,14 @@
     // Read index metadata in larger slices instead of issuing one File read per frame.
     // Payload bytes are skipped; they are fetched only when the corresponding frame is decoded.
     const INDEX_CHUNK_BYTES = 1024 * 1024;
+    const MAX_INDEXED_FRAMES = 1000000;
 
     const indexFile = async (file, onProgress) => {
         const headerBytes = await file.slice(0, HEADER_SIZE).arrayBuffer();
         const header = parseHeader(headerBytes);
+        if (header.frameCount > MAX_INDEXED_FRAMES) {
+            throw new Error('フレーム数が上限を超えています: ' + header.frameCount.toLocaleString() + ' > ' + MAX_INDEXED_FRAMES.toLocaleString());
+        }
         const maxPayload = Math.ceil((header.frameSize / 3) * 7 + 65536);
         const records = new Array(header.frameCount);
         let offset = HEADER_SIZE;
