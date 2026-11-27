@@ -16,6 +16,7 @@ FILES = (
     "video_to_sb3/scratch_sb3.py",
     "requirements.txt",
     "extensions/vtsb3player.js",
+    "extensions/vtsb3_pen_renderer.js",
     "extensions/vtsb3_decoder.js",
     "tools/build_player.py",
     "tools/build_scratch_sb3.py",
@@ -24,7 +25,9 @@ FILES = (
     "tests/test_player_builder.py",
     "tests/test_scratch_sb3.py",
     "tests/test_player_js_decoder.cjs",
+    "tests/test_pen_renderer.cjs",
     "README.md",
+    "docs/PEN_RENDERING_DESIGN.md",
 )
 
 def build(path: Path) -> Path:
