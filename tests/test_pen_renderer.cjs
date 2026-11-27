@@ -79,9 +79,9 @@ function testPenLayerUploadsOneWholeFrameAndRequestsOneRedraw() {
 
     const uploads = fake.calls.filter(call => call[0] === 'texSubImage2D');
     assert.equal(uploads.length, 1);
-    assert.equal(uploads[0][8], 2);
-    assert.equal(uploads[0][9], 2);
-    assert.deepEqual(Array.from(uploads[0][12]), [
+    assert.equal(uploads[0][5], 2);
+    assert.equal(uploads[0][6], 2);
+    assert.deepEqual(Array.from(uploads[0][9]), [
         0, 0, 255, 255, 255, 255, 255, 255,
         255, 0, 0, 255, 0, 255, 0, 255
     ]);
