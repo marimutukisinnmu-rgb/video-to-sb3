@@ -48,31 +48,69 @@
         return {version, flags, width, height, fpsNum, fpsDen, keyframeInterval, frameCount, frameSize};
     };
 
+    // Read index metadata in larger slices instead of issuing one File read per frame.
+    // Payload bytes are skipped; they are fetched only when the corresponding frame is decoded.
+    const INDEX_CHUNK_BYTES = 1024 * 1024;
+
     const indexFile = async (file, onProgress) => {
         const headerBytes = await file.slice(0, HEADER_SIZE).arrayBuffer();
         const header = parseHeader(headerBytes);
         const maxPayload = Math.ceil((header.frameSize / 3) * 7 + 65536);
         const records = new Array(header.frameCount);
         let offset = HEADER_SIZE;
-        for (let i = 0; i < header.frameCount; i++) {
-            if (offset + RECORD_SIZE > file.size) throw new Error('フレーム' + i + 'のレコードが途中で終了しています。');
-            const recordBytes = await file.slice(offset, offset + RECORD_SIZE).arrayBuffer();
-            const view = new DataView(recordBytes);
-            const frameIndex = view.getUint32(0, true);
-            const codec = view.getUint8(4);
-            const flags = view.getUint8(5);
-            const payloadSize = view.getUint32(6, true);
-            const checksum = view.getUint32(10, true);
-            if (frameIndex !== i) throw new Error('フレーム番号が不連続です: ' + frameIndex);
-            if (codec > 3) throw new Error('未対応のCodec ID: ' + codec);
-            if (flags !== 0) throw new Error('未対応のフレームフラグ: ' + flags);
-            if (!payloadSize || payloadSize > maxPayload || offset + RECORD_SIZE + payloadSize > file.size) {
-                throw new Error('フレーム' + i + 'のpayloadサイズが不正です。');
+        let indexedCount = 0;
+
+        while (indexedCount < header.frameCount) {
+            if (offset + RECORD_SIZE > file.size) {
+                throw new Error('フレーム' + indexedCount + 'のレコードが途中で終了しています。');
             }
-            records[i] = {index: i, codec, checksum, offset: offset + RECORD_SIZE, size: payloadSize};
-            offset += RECORD_SIZE + payloadSize;
-            if (onProgress && (i === header.frameCount - 1 || i % 60 === 0)) onProgress(i + 1, header.frameCount);
+
+            const chunkStart = offset;
+            const chunkEnd = Math.min(file.size, chunkStart + INDEX_CHUNK_BYTES);
+            const bytes = new Uint8Array(await file.slice(chunkStart, chunkEnd).arrayBuffer());
+            let cursor = 0;
+
+            while (cursor + RECORD_SIZE <= bytes.length && indexedCount < header.frameCount) {
+                const view = new DataView(bytes.buffer, bytes.byteOffset + cursor, RECORD_SIZE);
+                const frameIndex = view.getUint32(0, true);
+                const codec = view.getUint8(4);
+                const flags = view.getUint8(5);
+                const payloadSize = view.getUint32(6, true);
+                const checksum = view.getUint32(10, true);
+                if (frameIndex !== indexedCount) throw new Error('フレーム番号が不連続です: ' + frameIndex);
+                if (codec > 3) throw new Error('未対応のCodec ID: ' + codec);
+                if (flags !== 0) throw new Error('未対応のフレームフラグ: ' + flags);
+                if (!payloadSize || payloadSize > maxPayload) {
+                    throw new Error('フレーム' + indexedCount + 'のpayloadサイズが不正です。');
+                }
+
+                const payloadOffset = chunkStart + cursor + RECORD_SIZE;
+                const nextOffset = payloadOffset + payloadSize;
+                if (nextOffset > file.size) {
+                    throw new Error('フレーム' + indexedCount + 'のpayloadが途中で終了しています。');
+                }
+
+                records[indexedCount] = {
+                    index: indexedCount,
+                    codec,
+                    checksum,
+                    offset: payloadOffset,
+                    size: payloadSize
+                };
+                indexedCount++;
+                cursor = nextOffset - chunkStart;
+
+                if (onProgress && (indexedCount === header.frameCount || indexedCount % 60 === 0)) {
+                    onProgress(indexedCount, header.frameCount);
+                }
+            }
+
+            if (cursor === 0) {
+                throw new Error('フレーム' + indexedCount + 'のレコードを読み取れません。');
+            }
+            offset = chunkStart + cursor;
         }
+
         if (offset !== file.size) throw new Error('最終フレームの後ろに余分なデータがあります。');
         return {header, records};
     };
