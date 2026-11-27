@@ -58,6 +58,7 @@ class NativeScratchSB3Tests(unittest.TestCase):
                 self.assertIsNone(archive.testzip())
                 project = json.loads(archive.read("project.json"))
                 self.assertEqual(project["extensions"], [])
+                self.assertRegex(project["meta"]["vm"], r"^\d+\.\d+\.\d+(?:-|$)")
                 self.assertEqual(len(project["targets"]), 2)
                 sprite = project["targets"][1]
                 self.assertEqual(len(sprite["costumes"]), 3)
