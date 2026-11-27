@@ -288,7 +288,7 @@ def build_native_scratch_sb3(
                     "extensions": [],
                     "meta": {
                         "semver": "3.0.0",
-                        "vm": "",
+                        "vm": "0.2.0",
                         "agent": "video-to-sb3 native Scratch builder",
                     },
                 }
