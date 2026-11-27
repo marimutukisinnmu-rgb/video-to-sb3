@@ -80,6 +80,7 @@
             this.penSkin = null;
             this.penSkinId = -1;
             this.penDrawableId = -1;
+            this.layerReady = false;
         }
 
         ensureLayer() {
@@ -87,6 +88,7 @@
             if (!renderer || !renderer.gl) {
                 throw new Error('TurboWarp WebGLレンダラーが利用できません。');
             }
+            if (this.layerReady) return;
 
             if (!this.penSkin) {
                 this.penSkinId = renderer.createPenSkin();
@@ -111,6 +113,7 @@
             if (!this.penSkin._texture) {
                 throw new Error('PenSkinテクスチャを取得できません。');
             }
+            this.layerReady = true;
         }
 
         drawFrame(rgb) {
