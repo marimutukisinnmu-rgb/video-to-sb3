@@ -63,7 +63,7 @@ def build_project_json(
         "extensionURLs": {"vtsb3player": extension_url},
         "meta": {
             "semver": PROJECT_SEMVER,
-            "vm": "",
+            "vm": "0.2.0",
             "agent": project_title,
         },
     }
