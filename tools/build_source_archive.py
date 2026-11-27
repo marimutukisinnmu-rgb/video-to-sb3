@@ -16,8 +16,8 @@ FILES = (
     "video_to_sb3/scratch_sb3.py",
     "requirements.txt",
     "extensions/vtsb3player.js",
-    "extensions/vtsb3_pen_renderer.js",
     "extensions/vtsb3_decoder.js",
+    "tools/analyze_pen.py",
     "tools/build_player.py",
     "tools/build_scratch_sb3.py",
     "tools/serve_player.py",
@@ -25,10 +25,11 @@ FILES = (
     "tests/test_player_builder.py",
     "tests/test_scratch_sb3.py",
     "tests/test_player_js_decoder.cjs",
-    "tests/test_pen_renderer.cjs",
+    "tests/test_pen_analysis.py",
     "README.md",
     "docs/PEN_RENDERING_DESIGN.md",
 )
+
 
 def build(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,9 +56,15 @@ def build(path: Path) -> Path:
         raise
     return path
 
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Create and verify the VTSB3 player source archive.")
-    parser.add_argument("-o", "--output", type=Path, default=ROOT / "dist" / "vtsb3_player_sources.zip")
+    parser = argparse.ArgumentParser(
+        description="Create and verify the VTSB3 player source archive."
+    )
+    parser.add_argument(
+        "-o", "--output", type=Path,
+        default=ROOT / "dist" / "vtsb3_player_sources.zip"
+    )
     args = parser.parse_args()
     output = args.output if args.output.is_absolute() else ROOT / args.output
     result = build(output)
