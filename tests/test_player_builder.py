@@ -17,6 +17,7 @@ class PlayerBuilderTests(unittest.TestCase):
         self.assertNotIn("output.vtsb3", json.dumps(project))
         self.assertEqual(len(project["targets"]), 1)
         self.assertTrue(project["targets"][0]["isStage"])
+        self.assertRegex(project["meta"]["vm"], r"^\d+\.\d+\.\d+(?:-|$)")
 
     def test_rejects_non_unsandboxed_extension_url(self):
         with self.assertRaises(ValueError):
@@ -30,6 +31,7 @@ class PlayerBuilderTests(unittest.TestCase):
                 self.assertIsNone(archive.testzip())
                 project = json.loads(archive.read("project.json"))
                 self.assertEqual(project["extensions"], ["vtsb3player"])
+                self.assertRegex(project["meta"]["vm"], r"^\d+\.\d+\.\d+(?:-|$)")
                 self.assertEqual(len(project["targets"]), 1)
 
 if __name__ == "__main__":
