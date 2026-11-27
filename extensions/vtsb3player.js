@@ -222,7 +222,7 @@
             const frameDuration = 1000 / fps;
             let nextIndex = this.currentFrame + 1;
             let previousFrame = this.previousFrame;
-            let deadline = performance.now();
+            let deadline = null;
             let pendingStarted = performance.now();
             let pendingFrame = this._decodeFrame(nextIndex, previousFrame, file, indexed);
             this._setStatus('再生中…');
@@ -231,6 +231,7 @@
                 while (nextIndex < frameCount) {
                     const frame = await pendingFrame;
                     const decodeTime = performance.now() - pendingStarted;
+                    if (deadline === null) deadline = performance.now();
 
                     if (!this.playing || generation !== this.playbackGeneration ||
                         file !== this.file || indexed !== this.indexed) return;
