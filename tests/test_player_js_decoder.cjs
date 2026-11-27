@@ -10,6 +10,33 @@ vm.runInNewContext(source, sandbox, {filename: 'vtsb3_decoder.js'});
 const decoder = sandbox.module.exports;
 const inflate = async payload => new Uint8Array(zlib.inflateSync(Buffer.from(payload)));
 
+function makeIndexedContainer(frameCount, payloadSize) {
+    const header = Buffer.alloc(decoder.HEADER_SIZE);
+    Buffer.from([0x56, 0x54, 0x53, 0x42, 0x33, 0x0d, 0x0a, 0x1a]).copy(header, 0);
+    header.writeUInt16LE(1, 8);
+    header.writeUInt16LE(0, 10);
+    header.writeUInt32LE(1, 12);
+    header.writeUInt32LE(1, 16);
+    header.writeUInt32LE(30, 20);
+    header.writeUInt32LE(1, 24);
+    header.writeUInt32LE(30, 28);
+    header.writeBigUInt64LE(BigInt(frameCount), 32);
+
+    const recordSize = decoder.RECORD_SIZE;
+    const output = Buffer.alloc(decoder.HEADER_SIZE + frameCount * (recordSize + payloadSize));
+    header.copy(output, 0);
+    let offset = decoder.HEADER_SIZE;
+    for (let i = 0; i < frameCount; i++) {
+        output.writeUInt32LE(i, offset);
+        output.writeUInt8(0, offset + 4);
+        output.writeUInt8(0, offset + 5);
+        output.writeUInt32LE(payloadSize, offset + 6);
+        output.writeUInt32LE(0, offset + 10);
+        offset += recordSize + payloadSize;
+    }
+    return output;
+}
+
 function makeRle(rgb) {
     const parts = [];
     for (let i = 0; i < rgb.length; i += 3) {
@@ -63,6 +90,28 @@ function makeRle(rgb) {
         const nativeDecoded = await decoder.decodePayload(0, packed, null, frame0.length);
         assert.deepEqual(Buffer.from(nativeDecoded), frame0);
     }
+
+    // More than one index chunk: verifies that records spanning chunk boundaries
+    // are indexed without reading every frame header in a separate File operation.
+    const indexedBytes = makeIndexedContainer(1100, 1024);
+    const indexedBlob = new Blob([indexedBytes]);
+    const progressUpdates = [];
+    const indexed = await decoder.indexFile(indexedBlob, (done, total) => {
+        progressUpdates.push([done, total]);
+    });
+    assert.equal(indexed.records.length, 1100);
+    assert.equal(indexed.records[0].offset, decoder.HEADER_SIZE + decoder.RECORD_SIZE);
+    assert.equal(
+        indexed.records[1099].offset,
+        decoder.HEADER_SIZE + 1099 * (decoder.RECORD_SIZE + 1024) + decoder.RECORD_SIZE
+    );
+    assert.deepEqual(progressUpdates.at(-1), [1100, 1100]);
+
+    const truncated = new Blob([indexedBytes.subarray(0, indexedBytes.length - 1)]);
+    await assert.rejects(() => decoder.indexFile(truncated), /途中で終了/);
+
+    const withTrailingData = new Blob([indexedBytes, Buffer.from([0])]);
+    await assert.rejects(() => decoder.indexFile(withTrailingData), /余分なデータ/);
 
     const sourceVideo = process.env.VTSB3_TEST_FILE;
     if (sourceVideo) {
