@@ -4,9 +4,8 @@
         throw new Error('VTSB3 Player requires an unsandboxed extension. Load it from http://localhost:8000/.');
     }
 
-    const vm = Scratch.vm;
-    const runtime = vm.runtime;
     const DECODER_URL = 'http://localhost:8000/extensions/vtsb3_decoder.js';
+    const PEN_RENDERER_URL = 'http://localhost:8000/extensions/vtsb3_pen_renderer.js';
 
     const loadDecoder = () => new Promise((resolve, reject) => {
         if (window.VTSB3Decoder) return resolve(window.VTSB3Decoder);
@@ -25,19 +24,36 @@
         document.head.appendChild(script);
     });
 
+    const loadPenRenderer = () => new Promise((resolve, reject) => {
+        if (window.VTSB3PenRenderer) return resolve(window.VTSB3PenRenderer);
+        const existing = document.querySelector('script[data-vtsb3-pen-renderer="1"]');
+        if (existing) {
+            existing.addEventListener('load', () => resolve(window.VTSB3PenRenderer), {once: true});
+            existing.addEventListener('error', () => reject(new Error('Pen描画エンジンを読み込めません。')), {once: true});
+            return;
+        }
+        const script = document.createElement('script');
+        script.src = PEN_RENDERER_URL;
+        script.async = true;
+        script.dataset.vtsb3PenRenderer = '1';
+        script.onload = () => window.VTSB3PenRenderer ? resolve(window.VTSB3PenRenderer) : reject(new Error('Pen描画APIが見つかりません。'));
+        script.onerror = () => reject(new Error('Pen描画エンジンを読み込めません。'));
+        document.head.appendChild(script);
+    });
+
     class VTSB3Player {
         constructor () {
             this.decoderPromise = loadDecoder();
+            this.penRendererPromise = loadPenRenderer().then(api =>
+                new api.PenLayerRenderer(Scratch.vm, Scratch.vm.runtime)
+            );
+            this.penRenderer = null;
             this.file = null;
             this.indexed = null;
             this.currentFrame = -1;
             this.previousFrame = null;
             this.playing = false;
             this.playbackGeneration = 0;
-            this.rgbaBuffer = new Uint8Array(480 * 360 * 4);
-            this.penSkin = null;
-            this.penSkinId = -1;
-            this.penDrawableId = -1;
             this.panel = null;
             this.statusElement = null;
             this.fileElement = null;
@@ -144,51 +160,17 @@
                 (h.fpsNum / h.fpsDen).toFixed(3) + ' FPS / ' +
                 h.frameCount.toLocaleString() + ' frames');
             if (this.progressElement) this.progressElement.textContent = '読み込み完了。再生できます。';
-            this._ensurePenLayer();
+            await this._ensurePenLayer();
         }
 
-        _ensurePenLayer () {
-            const renderer = vm.renderer;
-            if (!renderer || !renderer.gl) throw new Error('TurboWarp WebGLレンダラーが利用できません。');
-            if (!this.penSkin) {
-                this.penSkinId = renderer.createPenSkin();
-                this.penDrawableId = renderer.createDrawable('pen');
-                renderer.updateDrawableSkinId(this.penDrawableId, this.penSkinId);
-                this.penSkin = renderer._allSkins[this.penSkinId];
-            }
-            if (this.penSkin && typeof this.penSkin.setRenderQuality === 'function') this.penSkin.setRenderQuality(1);
-            const size = this.penSkin && this.penSkin._size;
-            if (!size || size[0] !== 480 || size[1] !== 360) {
-                throw new Error('Penレイヤーが480×360ではありません。TurboWarpの標準ステージサイズで使用してください。');
-            }
+        async _ensurePenLayer () {
+            if (!this.penRenderer) this.penRenderer = await this.penRendererPromise;
+            this.penRenderer.ensureLayer();
         }
 
         _drawFrame (rgb) {
-            this._ensurePenLayer();
-            const width = 480, height = 360;
-            const rgba = this.rgbaBuffer;
-            // WebGL texture rows start at the bottom. VTSB3 rows start at the top.
-            for (let y = 0; y < height; y++) {
-                const sourceRow = (height - 1 - y) * width * 3;
-                const targetRow = y * width * 4;
-                for (let x = 0; x < width; x++) {
-                    const si = sourceRow + x * 3;
-                    const di = targetRow + x * 4;
-                    rgba[di] = rgb[si];
-                    rgba[di + 1] = rgb[si + 1];
-                    rgba[di + 2] = rgb[si + 2];
-                    rgba[di + 3] = 255;
-                }
-            }
-            const gl = vm.renderer.gl;
-            gl.bindTexture(gl.TEXTURE_2D, this.penSkin._texture);
-            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-            gl.bindTexture(gl.TEXTURE_2D, null);
-            vm.renderer.dirty = true;
-            runtime.requestRedraw();
+            if (!this.penRenderer) throw new Error('Pen描画エンジンが初期化されていません。');
+            this.penRenderer.drawFrame(rgb);
         }
 
         async _decodeFrame (index, previousFrame, file, indexed) {
@@ -288,8 +270,7 @@
             this.playing = false;
             this.currentFrame = -1;
             this.previousFrame = null;
-            if (this.penSkinId >= 0 && vm.renderer) vm.renderer.penClear(this.penSkinId);
-            if (runtime) runtime.requestRedraw();
+            if (this.penRenderer) this.penRenderer.clear();
             if (this.file) this._setStatus('停止中');
         }
 
