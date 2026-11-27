@@ -33,6 +33,8 @@
             this.currentFrame = -1;
             this.previousFrame = null;
             this.playing = false;
+            this.playbackGeneration = 0;
+            this.rgbaBuffer = new Uint8Array(480 * 360 * 4);
             this.penSkin = null;
             this.penSkinId = -1;
             this.penDrawableId = -1;
@@ -164,7 +166,7 @@
         _drawFrame (rgb) {
             this._ensurePenLayer();
             const width = 480, height = 360;
-            const rgba = new Uint8Array(width * height * 4);
+            const rgba = this.rgbaBuffer;
             // WebGL texture rows start at the bottom. VTSB3 rows start at the top.
             for (let y = 0; y < height; y++) {
                 const sourceRow = (height - 1 - y) * width * 3;
@@ -189,61 +191,98 @@
             runtime.requestRedraw();
         }
 
-        async _decodeFrame (index) {
+        async _decodeFrame (index, previousFrame, file, indexed) {
             const decoder = await this.decoderPromise;
-            const record = this.indexed.records[index];
-            const payload = new Uint8Array(await this.file.slice(record.offset, record.offset + record.size).arrayBuffer());
-            const frame = await decoder.decodePayload(record.codec, payload, this.previousFrame, this.indexed.header.frameSize);
-            if (decoder.crc32(frame) !== record.checksum) throw new Error('フレーム' + index + 'のCRC32が一致しません。');
+            const record = indexed.records[index];
+            const payload = new Uint8Array(await file.slice(record.offset, record.offset + record.size).arrayBuffer());
+            const frame = await decoder.decodePayload(
+                record.codec, payload, previousFrame, indexed.header.frameSize
+            );
+            if (decoder.crc32(frame) !== record.checksum) {
+                throw new Error('フレーム' + index + 'のCRC32が一致しません。');
+            }
             return frame;
         }
 
         async play () {
             if (!this.file || !this.indexed) throw new Error('先にVTSB3ファイルを選択してください。');
             if (this.playing) return;
-            if (this.currentFrame >= this.indexed.header.frameCount - 1) {
+
+            const file = this.file;
+            const indexed = this.indexed;
+            const generation = ++this.playbackGeneration;
+            const frameCount = indexed.header.frameCount;
+            if (this.currentFrame >= frameCount - 1) {
                 this.currentFrame = -1;
                 this.previousFrame = null;
             }
+
             this.playing = true;
-            const fps = this.indexed.header.fpsNum / this.indexed.header.fpsDen;
+            const fps = indexed.header.fpsNum / indexed.header.fpsDen;
             const frameDuration = 1000 / fps;
+            let nextIndex = this.currentFrame + 1;
+            let previousFrame = this.previousFrame;
+            let deadline = performance.now();
+            let pendingFrame = this._decodeFrame(nextIndex, previousFrame, file, indexed);
             this._setStatus('再生中…');
-            const tick = async () => {
-                if (!this.playing) return;
-                const started = performance.now();
-                const next = this.currentFrame + 1;
-                try {
-                    const frame = await this._decodeFrame(next);
-                    if (!this.playing) return;
+
+            try {
+                while (nextIndex < frameCount) {
+                    const decodeStarted = performance.now();
+                    const frame = await pendingFrame;
+                    const decodeTime = performance.now() - decodeStarted;
+
+                    if (!this.playing || generation !== this.playbackGeneration ||
+                        file !== this.file || indexed !== this.indexed) return;
+
+                    const remaining = deadline - performance.now();
+                    if (remaining > 0) {
+                        await new Promise(resolve => setTimeout(resolve, remaining));
+                    }
+                    if (!this.playing || generation !== this.playbackGeneration ||
+                        file !== this.file || indexed !== this.indexed) return;
+
                     this._drawFrame(frame);
-                    this.currentFrame = next;
+                    this.currentFrame = nextIndex;
                     this.previousFrame = frame;
-                    if (this.progressElement) this.progressElement.textContent =
-                        'Frame ' + (next + 1) + ' / ' + this.indexed.header.frameCount;
-                    const spent = performance.now() - started;
-                    if (this.fpsElement) this.fpsElement.textContent =
-                        '処理時間 ' + spent.toFixed(1) + ' ms / 目標 ' + fps.toFixed(1) + ' FPS';
-                    if (this.currentFrame + 1 >= this.indexed.header.frameCount) {
+                    previousFrame = frame;
+
+                    if (this.progressElement) {
+                        this.progressElement.textContent =
+                            'Frame ' + (nextIndex + 1) + ' / ' + frameCount;
+                    }
+                    if (this.fpsElement) {
+                        this.fpsElement.textContent =
+                            'デコード ' + decodeTime.toFixed(1) + ' ms / 目標 ' + fps.toFixed(1) + ' FPS';
+                    }
+
+                    nextIndex++;
+                    if (nextIndex >= frameCount) {
                         this.playing = false;
                         this._setStatus('再生完了');
                         return;
                     }
-                    setTimeout(tick, Math.max(0, frameDuration - spent));
-                } catch (error) {
+
+                    // Decode the next frame while waiting for its presentation deadline.
+                    // XOR frames are dependent, so keep exactly one sequential frame in flight.
+                    pendingFrame = this._decodeFrame(nextIndex, previousFrame, file, indexed);
+                    deadline += frameDuration;
+                }
+            } catch (error) {
+                if (generation === this.playbackGeneration && file === this.file && indexed === this.indexed) {
                     this.playing = false;
                     this._setStatus('再生エラー: ' + error.message);
                 }
-            };
-            tick();
+            }
         }
-
         pause () {
+            this.playbackGeneration++;
             this.playing = false;
             if (this.file && this.indexed && this.currentFrame >= 0) this._setStatus('一時停止中');
         }
 
         stop () {
+            this.playbackGeneration++;
             this.playing = false;
             this.currentFrame = -1;
             this.previousFrame = null;
