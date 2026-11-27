@@ -31,7 +31,7 @@
         }
 
         // PenSkin texture coordinates are bottom-up; VTSB3 RGB rows are top-down.
-        if (LITTLE_ENDIAN) {
+        if (LITTLE_ENDIAN && output.byteOffset % 4 === 0) {
             const words = new Uint32Array(
                 output.buffer,
                 output.byteOffset,
