@@ -113,6 +113,20 @@ function makeRle(rgb) {
     const withTrailingData = new Blob([indexedBytes, Buffer.from([0])]);
     await assert.rejects(() => decoder.indexFile(withTrailingData), /余分なデータ/);
 
+    const excessiveHeader = Buffer.alloc(decoder.HEADER_SIZE);
+    Buffer.from([0x56, 0x54, 0x53, 0x42, 0x33, 0x0d, 0x0a, 0x1a]).copy(excessiveHeader, 0);
+    excessiveHeader.writeUInt16LE(1, 8);
+    excessiveHeader.writeUInt32LE(1, 12);
+    excessiveHeader.writeUInt32LE(1, 16);
+    excessiveHeader.writeUInt32LE(30, 20);
+    excessiveHeader.writeUInt32LE(1, 24);
+    excessiveHeader.writeUInt32LE(30, 28);
+    excessiveHeader.writeBigUInt64LE(1000001n, 32);
+    await assert.rejects(
+        () => decoder.indexFile(new Blob([excessiveHeader])),
+        /上限を超えています/
+    );
+
     const sourceVideo = process.env.VTSB3_TEST_FILE;
     if (sourceVideo) {
         const blob = new Blob([fs.readFileSync(sourceVideo)]);
