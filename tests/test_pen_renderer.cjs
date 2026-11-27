@@ -54,7 +54,10 @@ function createFakeRuntime() {
         gl,
         _allSkins: {7: skin},
         dirty: false,
-        createPenSkin: () => 7,
+        createPenSkin: () => {
+            calls.push(['createPenSkin']);
+            return 7;
+        },
         createDrawable: type => {
             calls.push(['createDrawable', type]);
             return 9;
@@ -89,6 +92,20 @@ function testPenLayerUploadsOneWholeFrameAndRequestsOneRedraw() {
     assert.deepEqual(fake.runtimeCalls, ['redraw']);
 }
 
+function testReusesRgbaBufferAndPenLayerAcrossFrames() {
+    const fake = createFakeRuntime();
+    const pen = new PenLayerRenderer({renderer: fake.renderer}, fake.runtime, 2, 2);
+    const rgb = new Uint8Array(2 * 2 * 3);
+    pen.drawFrame(rgb);
+    const firstBuffer = pen.rgbaBuffer;
+    pen.drawFrame(rgb);
+
+    assert.equal(pen.rgbaBuffer, firstBuffer);
+    assert.equal(fake.calls.filter(call => call[0] === 'createPenSkin').length, 1);
+    assert.equal(fake.calls.filter(call => call[0] === 'texSubImage2D').length, 2);
+    assert.equal(fake.runtimeCalls.length, 2);
+}
+
 function testClearClearsPenSkinAndRequestsRedraw() {
     const fake = createFakeRuntime();
     const pen = new PenLayerRenderer({renderer: fake.renderer}, fake.runtime, 2, 2);
@@ -102,5 +119,6 @@ function testClearClearsPenSkinAndRequestsRedraw() {
 testRgbConversionAndVerticalFlip();
 testRejectsInvalidBufferSizes();
 testPenLayerUploadsOneWholeFrameAndRequestsOneRedraw();
+testReusesRgbaBufferAndPenLayerAcrossFrames();
 testClearClearsPenSkinAndRequestsRedraw();
 console.log('Pen renderer tests passed.');
