@@ -51,12 +51,16 @@ jobs:
         run: |
           node --check extensions/vtsb3_decoder.js
           node --check extensions/vtsb3player.js
+          node --check extensions/vtsb3_pen_renderer.js
 
       - name: Run Python tests
         run: python -m unittest discover -s tests -v
 
       - name: Run JavaScript decoder tests
         run: node tests/test_player_js_decoder.cjs
+
+      - name: Run JavaScript Pen renderer tests
+        run: node tests/test_pen_renderer.cjs
 
       - name: Upload player artifacts
         uses: actions/upload-artifact@v4
