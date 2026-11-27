@@ -207,6 +207,9 @@
             let deadline = null;
             let pendingStarted = performance.now();
             let pendingFrame = this._decodeFrame(nextIndex, previousFrame, file, indexed);
+            let lastPresentedAt = null;
+            const presentIntervals = [];
+            let intervalSum = 0;
             this._setStatus('再生中…');
 
             try {
@@ -225,18 +228,33 @@
                     if (!this.playing || generation !== this.playbackGeneration ||
                         file !== this.file || indexed !== this.indexed) return;
 
+                    const penStarted = performance.now();
                     this._drawFrame(frame);
+                    const penTime = performance.now() - penStarted;
+                    const presentedAt = performance.now();
+                    if (lastPresentedAt !== null) {
+                        const interval = presentedAt - lastPresentedAt;
+                        presentIntervals.push(interval);
+                        intervalSum += interval;
+                        if (presentIntervals.length > 30) intervalSum -= presentIntervals.shift();
+                    }
+                    lastPresentedAt = presentedAt;
                     this.currentFrame = nextIndex;
                     this.previousFrame = frame;
                     previousFrame = frame;
 
-                    if (this.progressElement) {
+                    if (this.progressElement && (nextIndex % 5 === 0 || nextIndex === frameCount - 1)) {
                         this.progressElement.textContent =
                             'Frame ' + (nextIndex + 1) + ' / ' + frameCount;
                     }
-                    if (this.fpsElement) {
+                    if (this.fpsElement && (nextIndex % 5 === 0 || nextIndex === frameCount - 1)) {
+                        const transferFps = intervalSum > 0
+                            ? (presentIntervals.length * 1000 / intervalSum).toFixed(1)
+                            : '計測中';
                         this.fpsElement.textContent =
-                            'デコード ' + decodeTime.toFixed(1) + ' ms / 目標 ' + fps.toFixed(1) + ' FPS';
+                            'Decode ' + decodeTime.toFixed(1) + ' ms / Pen変換+転送 ' +
+                            penTime.toFixed(1) + ' ms / 転送間隔 ' + transferFps + ' FPS / 目標 ' +
+                            fps.toFixed(1) + ' FPS';
                     }
 
                     nextIndex++;
