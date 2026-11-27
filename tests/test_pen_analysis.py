@@ -36,9 +36,9 @@ class PenAnalysisTests(unittest.TestCase):
                 for frame in frames:
                     writer.write_frame(frame)
 
-            result = analyze_vtsb3(source, sample_every=2)
+            result = analyze_vtsb3(source, sample_every=1)
             self.assertEqual(result["frame_count"], 3)
-            self.assertEqual(result["sampled_frames"], 2)
+            self.assertEqual(result["sampled_frames"], 3)
             self.assertEqual(result["minimum_spans"], 2)
             self.assertEqual(result["maximum_spans"], 4)
             self.assertGreater(result["estimated_pen_blocks_per_frame"], 0)
