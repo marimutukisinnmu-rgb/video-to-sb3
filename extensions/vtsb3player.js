@@ -223,14 +223,14 @@
             let nextIndex = this.currentFrame + 1;
             let previousFrame = this.previousFrame;
             let deadline = performance.now();
+            let pendingStarted = performance.now();
             let pendingFrame = this._decodeFrame(nextIndex, previousFrame, file, indexed);
             this._setStatus('再生中…');
 
             try {
                 while (nextIndex < frameCount) {
-                    const decodeStarted = performance.now();
                     const frame = await pendingFrame;
-                    const decodeTime = performance.now() - decodeStarted;
+                    const decodeTime = performance.now() - pendingStarted;
 
                     if (!this.playing || generation !== this.playbackGeneration ||
                         file !== this.file || indexed !== this.indexed) return;
@@ -265,6 +265,7 @@
 
                     // Decode the next frame while waiting for its presentation deadline.
                     // XOR frames are dependent, so keep exactly one sequential frame in flight.
+                    pendingStarted = performance.now();
                     pendingFrame = this._decodeFrame(nextIndex, previousFrame, file, indexed);
                     deadline += frameDuration;
                 }
