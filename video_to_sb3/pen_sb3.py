@@ -616,26 +616,6 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
 
     return definition, arg_ids
 
-er(
-        "operator_multiply", y_step,
-        inputs={"NUM1": _reporter_input(y_step_size), "NUM2": _num(-1)},
-    )
-    graph.data[y_step]["inputs"]["DY"] = _reporter_input(negative_y_step)
-
-    row_add = graph.add(
-        "data_changevariableby", parent=row_loop,
-        fields={"VARIABLE": ["row index", variable_ids["row index"]]},
-        inputs={"VALUE": _num(1)},
-    )
-    graph.chain(row_repeat_until, [row_separator_skip])
-    graph.chain(row_separator_skip, [reset_x, y_step, row_add])
-    graph.chain(goto, [row_loop])
-    graph.chain(progress_set, [row_set, goto])
-    graph.chain(pen_size, [progress_set])
-    graph.chain(clear, [pen_size])
-    graph.chain(definition, [clear])
-
-    return definition, arg_ids
 
 
 def _call_mutation(proccode: str, arg_ids: list[str]) -> dict[str, Any]:
