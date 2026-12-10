@@ -92,7 +92,7 @@ py tools/analyze_pen.py output.vtsb3 --scale 4 --every 1 --palette three-tone
 
 ### Scratch Web版のサイズ制限
 
-Scratch Web版では `project.json` に5MBの上限があります。ビルダーは既定で5MiBを上限として、超える場合は途中で停止し、不完全なSB3を残しません。サンプリング解析は概算なので、境界付近では生成時の正確なサイズ確認が必要です。
+Scratch Web版では `project.json` に5,000,000 bytes（5 MB）の上限があります。ビルダーもこの値を既定にし、超える場合は途中で停止して不完全なSB3を残しません。サンプリング解析は概算なので、境界付近では生成時の正確なサイズ確認が必要です。
 
 Scratch Desktopなどオフライン環境向けには `--no-project-json-limit` で上限を解除できます。ただし、非常に大きいプロジェクトは読み込み時のメモリ使用量も増えます。Web版ではこのオプションを使用しないでください。
 
