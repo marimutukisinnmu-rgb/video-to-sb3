@@ -191,33 +191,7 @@ def decode_pen_frame(code: str, width: int, height: int) -> list[list[int]]:
         pixels: list[int] = []
         for pos in range(0, len(row), 4):
             color_char = row[pos]
-            if color_char not in "012":
-                raise PenSB3Error(f"RLE行{y}に不正な色コードがあります: {color_char}")
-            run_text = row[pos + 1:pos + 4]
-            if not run_text.isdigit():
-                raise PenSB3Error(f"RLE行{y}に不正なラン長があります: {run_text}")
-            run = int(run_text)
-            if run < 1:
-                raise PenSB3Error("RLEのラン長は1以上である必要があります。")
-            pixels.extend([int(color_char)] * run)
-        if len(pixels) != width:
-            raise PenSB3Error(f"RLE行{y}の幅が一致しません: {len(pixels)} != {width}")
-        decoded.append(pixels)
-    return decoded
-t in "012":
-                raise PenSB3Error(f"RLE行{y}に不正な色コードがあります: {color_char}")
-            run_text = row[pos + 1:pos + 4]
-            if not run_text.isdigit():
-                raise PenSB3Error(f"RLE行{y}に不正なラン長があります: {run_text}")
-            run = int(run_text)
-            if run < 1:
-                raise PenSB3Error("RLEのラン長は1以上である必要があります。")
-            pixels.extend([int(color_char)] * run)
-        if len(pixels) != width:
-            raise PenSB3Error(f"RLE行{y}の幅が一致しません: {len(pixels)} != {width}")
-        decoded.append(pixels)
-    return decoded
-
+            if color_char no
 
 def _uid() -> str:
     return uuid.uuid4().hex[:20]
@@ -415,17 +389,6 @@ def _build_color_choice(
     even = graph.reporter(
         "operator_equals", third_if,
         inputs={"OPERAND1": _reporter_input(parity), "OPERAND2": _num(0)},
-    )
-    graph.data[third_if]["inputs"]["CONDITION"] = [2, even]
-    gray_black = graph.add("pen_setPenColorToColor", parent=third_if,
-                           inputs={"COLOR": _num("#000000", 9)})
-    gray_white = graph.add("pen_setPenColorToColor", parent=third_if,
-                           inputs={"COLOR": _num("#ffffff", 9)})
-    graph.data[third_if]["inputs"]["SUBSTACK"] = [2, gray_black]
-    graph.data[third_if]["inputs"]["SUBSTACK2"] = [2, gray_white]
-    return first_if
-
-D1": _reporter_input(parity), "OPERAND2": _num(0)},
     )
     graph.data[third_if]["inputs"]["CONDITION"] = [2, even]
     gray_black = graph.add("pen_setPenColorToColor", parent=third_if,
