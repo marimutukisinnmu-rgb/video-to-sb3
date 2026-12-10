@@ -1,7 +1,8 @@
-"""Estimate the amount of native Scratch Pen work needed for VTSB3 frames."""
+"""Estimate native Scratch Pen rendering work and project.json size for VTSB3."""
 from __future__ import annotations
 
 import argparse
+import math
 import statistics
 import sys
 from dataclasses import dataclass
@@ -12,6 +13,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from video_to_sb3.container import VTSB3Reader
+from video_to_sb3.pen_sb3 import encode_pen_frame
+
+SCRATCH_PROJECT_JSON_LIMIT = 5 * 1024 * 1024
+PROJECT_JSON_FIXED_RESERVE = 128 * 1024
 
 
 @dataclass(frozen=True)
@@ -19,164 +24,185 @@ class PenFrameStats:
     frame_index: int
     horizontal_spans: int
     single_pixel_spans: int
+    encoded_bytes: int
 
 
-def _numpy_module():
-    try:
-        import numpy
-    except ImportError:
-        return None
-    return numpy
+def count_rle_spans(code: str) -> tuple[int, int]:
+    """Count run tokens and one-pixel runs in the reference-compatible RLE text."""
+    total = 0
+    single = 0
+    rows = code.split("///")
+    if len(rows) < 2:
+        raise ValueError("Pen RLE data has no row terminators")
+    for row in rows[:-1]:
+        row = row.strip()
+        if not row or len(row) % 4:
+            raise ValueError("Pen RLE row has an invalid token length")
+        total += len(row) // 4
+        for offset in range(0, len(row), 4):
+            if row[offset] not in "012" or not row[offset + 1:offset + 4].isdigit():
+                raise ValueError("Pen RLE row has an invalid token")
+            if row[offset + 1:offset + 4] == "001":
+                single += 1
+    return total, single
 
 
-def count_horizontal_spans(
-    rgb: bytes,
-    width: int,
-    height: int,
-) -> tuple[int, int]:
-    """Count exact-color horizontal runs without joining across row boundaries."""
-    expected = width * height * 3
-    if len(rgb) != expected:
-        raise ValueError(f"RGB24 size mismatch: {len(rgb)} != {expected}")
-    if width < 1 or height < 1:
-        raise ValueError("width and height must be positive")
-
-    np = _numpy_module()
-    total_spans = 0
-    single_pixel_spans = 0
-
-    if np is not None:
-        pixels = np.frombuffer(rgb, dtype=np.uint8).reshape(height, width, 3)
-        for row in pixels:
-            boundaries = np.flatnonzero(np.any(row[1:] != row[:-1], axis=1)) + 1
-            starts = np.concatenate((np.array([0]), boundaries))
-            ends = np.concatenate((boundaries, np.array([width])))
-            lengths = ends - starts
-            total_spans += int(lengths.size)
-            single_pixel_spans += int(np.count_nonzero(lengths == 1))
-        return total_spans, single_pixel_spans
-
-    view = memoryview(rgb)
-    row_bytes = width * 3
-    for y in range(height):
-        row_start = y * row_bytes
-        run_length = 1
-        for x in range(1, width):
-            current = row_start + x * 3
-            previous = current - 3
-            if (
-                view[current] == view[previous]
-                and view[current + 1] == view[previous + 1]
-                and view[current + 2] == view[previous + 2]
-            ):
-                run_length += 1
-            else:
-                total_spans += 1
-                single_pixel_spans += int(run_length == 1)
-                run_length = 1
-        total_spans += 1
-        single_pixel_spans += int(run_length == 1)
-
-    return total_spans, single_pixel_spans
-
-
-def analyze_vtsb3(path: Path, sample_every: int = 30) -> dict:
-    if sample_every < 1:
-        raise ValueError("sample_every must be >= 1")
+def analyze_vtsb3(
+    path: Path,
+    *,
+    sample_every: int = 30,
+    every: int = 1,
+    scale: int = 2,
+    palette: str = "three-tone",
+    threshold: int = 128,
+) -> dict:
+    if sample_every < 1 or every < 1:
+        raise ValueError("sample_every and every must be >= 1")
+    if scale < 1:
+        raise ValueError("scale must be >= 1")
 
     sampled: list[PenFrameStats] = []
     with VTSB3Reader(path) as reader:
         header = reader.header
+        if header.width % scale or header.height % scale:
+            raise ValueError("scale must divide both VTSB3 dimensions")
+        output_width = header.width // scale
+        output_height = header.height // scale
+        if output_width > 999:
+            raise ValueError("RLE width must be at most 999 pixels")
+        selected_count = (header.frame_count + every - 1) // every
+        output_fps = header.fps / every
+        selected_index = 0
+
         for frame_index, rgb in enumerate(reader.frames()):
-            if frame_index % sample_every:
+            if frame_index % every:
                 continue
-            spans, singles = count_horizontal_spans(
-                rgb, header.width, header.height
-            )
-            sampled.append(PenFrameStats(frame_index, spans, singles))
+            if selected_index % sample_every == 0:
+                code = encode_pen_frame(
+                    rgb, header.width, header.height,
+                    palette=palette, threshold=threshold, scale=scale,
+                )
+                spans, single_spans = count_rle_spans(code)
+                sampled.append(PenFrameStats(
+                    frame_index=frame_index,
+                    horizontal_spans=spans,
+                    single_pixel_spans=single_spans,
+                    encoded_bytes=len(code.encode("ascii")),
+                ))
+            selected_index += 1
 
     if not sampled:
         raise ValueError("No frames were sampled")
 
-    values = [item.horizontal_spans for item in sampled]
-    single_values = [item.single_pixel_spans for item in sampled]
-    average_spans = statistics.fmean(values)
-    # A practical first-pass estimate: one color update and one horizontal move
-    # per span, plus four row setup/teardown blocks per image row.
-    estimated_blocks = average_spans * 2 + header.height * 4
+    spans = [item.horizontal_spans for item in sampled]
+    singles = [item.single_pixel_spans for item in sampled]
+    encoded_sizes = [item.encoded_bytes for item in sampled]
+    average_spans = statistics.fmean(spans)
+    average_encoded = statistics.fmean(encoded_sizes)
+    estimated_data_bytes = math.ceil(average_encoded * selected_count)
+    estimated_json_bytes = estimated_data_bytes + selected_count * 3 + PROJECT_JSON_FIXED_RESERVE
+    # 5 command blocks per run (set color, pen down, move, pen up, counter increment)
+    # plus 4 row-maintenance blocks and a small fixed overhead. Reporter evaluations
+    # are not included, so this is a lower-bound command count, not a VM cost estimate.
+    command_blocks_per_frame = average_spans * 5 + output_height * 4 + 8
+    pixel_size_x = 480 // output_width if output_width and 480 % output_width == 0 else 0
+    pixel_size_y = 360 // output_height if output_height and 360 % output_height == 0 else 0
+    stage_fit = pixel_size_x > 0 and pixel_size_x == pixel_size_y
 
     return {
-        "width": header.width,
-        "height": header.height,
-        "fps": float(header.fps),
-        "frame_count": header.frame_count,
+        "source_width": header.width,
+        "source_height": header.height,
+        "output_width": output_width,
+        "output_height": output_height,
+        "pixel_size": pixel_size_x if stage_fit else None,
+        "stage_fit": stage_fit,
+        "source_fps": float(header.fps),
+        "output_fps": float(output_fps),
+        "source_frame_count": header.frame_count,
+        "output_frame_count": selected_count,
+        "every": every,
+        "scale": scale,
+        "palette": palette,
         "sample_every": sample_every,
         "sampled_frames": len(sampled),
         "average_spans": average_spans,
-        "median_spans": statistics.median(values),
-        "minimum_spans": min(values),
-        "maximum_spans": max(values),
-        "average_single_pixel_spans": statistics.fmean(single_values),
+        "median_spans": statistics.median(spans),
+        "minimum_spans": min(spans),
+        "maximum_spans": max(spans),
+        "average_single_pixel_spans": statistics.fmean(singles),
         "average_single_pixel_ratio": (
-            statistics.fmean(single_values) / average_spans
-            if average_spans else 0.0
+            statistics.fmean(singles) / average_spans if average_spans else 0.0
         ),
-        "estimated_pen_blocks_per_frame": estimated_blocks,
-        "estimated_pen_blocks_per_second": estimated_blocks * float(header.fps),
+        "average_encoded_bytes": average_encoded,
+        "estimated_data_bytes": estimated_data_bytes,
+        "estimated_project_json_bytes": estimated_json_bytes,
+        "fits_project_json_limit": estimated_json_bytes <= SCRATCH_PROJECT_JSON_LIMIT,
+        "estimated_pen_commands_per_frame": command_blocks_per_frame,
+        "estimated_pen_commands_per_second": command_blocks_per_frame * float(output_fps),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Estimate horizontal Pen drawing spans in a VTSB3 file."
+        description="Estimate native Scratch Pen RLE size and drawing work for a VTSB3 file."
     )
     parser.add_argument("input", type=Path, help="Input .vtsb3 file")
-    parser.add_argument(
-        "--sample-every",
-        type=int,
-        default=30,
-        help="Analyze one frame every N frames (default: 30; use 1 for every frame)",
-    )
+    parser.add_argument("--sample-every", type=int, default=30,
+                        help="Analyze one selected frame every N frames (default: 30)")
+    parser.add_argument("--every", type=int, default=1,
+                        help="Match build-pen frame skipping (default: 1)")
+    parser.add_argument("--scale", type=int, default=2,
+                        help="Average-downsample factor (default: 2; 480x360 becomes 240x180)")
+    parser.add_argument("--palette", choices=("bw", "three-tone", "ordered"),
+                        default="three-tone")
+    parser.add_argument("--threshold", type=int, default=128,
+                        help="Monochrome threshold for --palette bw (0..255)")
     args = parser.parse_args(argv)
 
     try:
-        result = analyze_vtsb3(args.input, args.sample_every)
+        if not 0 <= args.threshold <= 255:
+            raise ValueError("threshold must be between 0 and 255")
+        result = analyze_vtsb3(
+            args.input,
+            sample_every=args.sample_every,
+            every=args.every,
+            scale=args.scale,
+            palette=args.palette,
+            threshold=args.threshold,
+        )
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
     print("Native Scratch Pen analysis")
     print(f"Input: {args.input}")
-    print(f"Resolution: {result['width']}x{result['height']}")
-    print(f"FPS: {result['fps']:.3f}")
-    print(f"Frames: {result['frame_count']:,}")
     print(
-        f"Sampled: {result['sampled_frames']:,} "
-        f"(every {result['sample_every']} frames)"
+        f"Resolution: {result['source_width']}x{result['source_height']} -> "
+        f"{result['output_width']}x{result['output_height']}"
     )
+    print(f"Pixel size on Scratch stage: {result['pixel_size'] or 'not an integer 4:3 fit'}")
+    print(f"FPS: {result['source_fps']:.3f} -> {result['output_fps']:.3f}")
+    print(f"Frames: {result['source_frame_count']:,} -> {result['output_frame_count']:,}")
+    print(f"Palette: {result['palette']} | scale={result['scale']} | every={result['every']}")
+    print(f"Sampled: {result['sampled_frames']:,} selected frames")
     print(f"Average horizontal spans/frame: {result['average_spans']:,.1f}")
     print(f"Median spans/frame: {result['median_spans']:,.1f}")
-    print(
-        f"Min / max spans/frame: {result['minimum_spans']:,} / "
-        f"{result['maximum_spans']:,}"
-    )
+    print(f"Min / max spans/frame: {result['minimum_spans']:,} / {result['maximum_spans']:,}")
     print(
         "Single-pixel spans: "
         f"{result['average_single_pixel_spans']:,.1f} per frame "
         f"({result['average_single_pixel_ratio']:.1%})"
     )
+    print(f"Average RLE bytes/frame: {result['average_encoded_bytes']:,.1f}")
+    print(f"Estimated RLE data: {result['estimated_data_bytes']:,} bytes")
     print(
-        "Estimated Pen block executions/frame: "
-        f"{result['estimated_pen_blocks_per_frame']:,.0f}"
+        f"Estimated project.json: {result['estimated_project_json_bytes']:,} bytes "
+        f"/ {SCRATCH_PROJECT_JSON_LIMIT:,} byte web limit"
     )
-    print(
-        "Estimated Pen block executions/second: "
-        f"{result['estimated_pen_blocks_per_second']:,.0f}"
-    )
-    print(
-        "Note: this counts exact RGB runs. It does not guarantee playback FPS; "
-        "the actual Scratch VM must be benchmarked."
-    )
+    print(f"Within estimated Scratch web limit: {'yes' if result['fits_project_json_limit'] else 'no'}")
+    print(f"Estimated Pen command blocks/frame: {result['estimated_pen_commands_per_frame']:,.0f}")
+    print(f"Estimated Pen command blocks/second: {result['estimated_pen_commands_per_second']:,.0f}")
+    print("Note: command count excludes reporter evaluations and is not a playback benchmark.")
     return 0
 
 
