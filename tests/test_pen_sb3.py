@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from video_to_sb3.pen_sb3 import (
     build_pen_sb3,
     decode_pen_frame,
     encode_pen_frame,
+    _quantize_rgb,
 )
 
 
@@ -49,6 +51,23 @@ class PenFrameEncodingTests(unittest.TestCase):
                      [0, 0, 0] * 2 + [255, 255, 255] * 2)
         code = encode_pen_frame(rgb, 4, 2, palette="bw", threshold=128, scale=2)
         self.assertEqual(decode_pen_frame(code, 2, 1), [[0, 1]])
+
+    def test_numpy_and_fallback_downsampling_match_on_half_values(self):
+        # First 2x2 cell averages to 127.5, which rounds to 128 in both paths.
+        rgb = bytes([
+            0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ])
+        fast, fast_w, fast_h = _quantize_rgb(rgb, 4, 2, palette="bw", threshold=128, scale=2)
+        with patch("video_to_sb3.pen_sb3._numpy", return_value=None):
+            fallback, fallback_w, fallback_h = _quantize_rgb(
+                rgb, 4, 2, palette="bw", threshold=128, scale=2
+            )
+        fast_rows = fast.tolist() if hasattr(fast, "tolist") else fast
+        self.assertEqual((fast_w, fast_h), (2, 1))
+        self.assertEqual((fallback_w, fallback_h), (2, 1))
+        self.assertEqual(fast_rows, [[1, 1]])
+        self.assertEqual(fallback, [[1, 1]])
 
     def test_invalid_scale_and_rle_width(self):
         with self.assertRaises(PenSB3Error):
