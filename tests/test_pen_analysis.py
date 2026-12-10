@@ -10,7 +10,7 @@ from tools.analyze_pen import analyze_vtsb3, count_rle_spans
 
 class PenAnalysisTests(unittest.TestCase):
     def test_counts_reference_rle_tokens(self):
-        spans, singles = count_rle_spans("000002/// 100001///")
+        spans, singles = count_rle_spans("0002/// 1001///")
         self.assertEqual(spans, 2)
         self.assertEqual(singles, 1)
 
