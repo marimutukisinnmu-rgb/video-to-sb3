@@ -948,7 +948,28 @@ def _validate_project(project: dict[str, Any], frame_count: int) -> None:
         raise PenSB3Error("フレーム描画ブロックにwarp=trueが設定されていません。")
 
 
-ension, WebGL, Canvas, PenSkin internals, or per-frame costumes are used.
+def build_pen_sb3(
+    input_path: str | Path,
+    output_path: str | Path,
+    *,
+    palette: str = "three-tone",
+    threshold: int = 128,
+    scale: int = 2,
+    every: int = 1,
+    loop: bool = False,
+    overwrite: bool = False,
+    max_size_bytes: int | None = None,
+    max_project_json_bytes: int | None = DEFAULT_PROJECT_JSON_LIMIT,
+    progress_callback: ProgressCallback | None = None,
+) -> PenSB3Result:
+    """Build an SB3 that uses only the official Scratch Pen extension.
+
+    VTSB3 is decoded offline to compact row-wise RLE strings. At runtime, the
+    Scratch project draws those spans with native Pen and motion blocks; no JS
+    extension, WebGL, Canvas, PenSkin internals, or per-frame costumes are used.
+    The default scale=2 reduces 480x360 input to 240x180 and draws each sample
+    as a 2x2 Pen mark, matching the supplied 100% Pen reference resolution.
+    """
     The default scale=2 reduces 480x360 input to 240x180 and draws each sample
     as a 2x2 Pen mark, matching the supplied 100% Pen reference resolution.
     """
