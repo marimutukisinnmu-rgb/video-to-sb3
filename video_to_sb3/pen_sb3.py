@@ -204,3 +204,224 @@ def decode_pen_frame(code: str, width: int, height: int) -> list[list[int]]:
             raise PenSB3Error(f"RLE行{y}の幅が一致しません: {len(pixels)} != {width}")
         decoded.append(pixels)
     return decoded
+t in "012":
+                raise PenSB3Error(f"RLE行{y}に不正な色コードがあります: {color_char}")
+            run_text = row[pos + 1:pos + 4]
+            if not run_text.isdigit():
+                raise PenSB3Error(f"RLE行{y}に不正なラン長があります: {run_text}")
+            run = int(run_text)
+            if run < 1:
+                raise PenSB3Error("RLEのラン長は1以上である必要があります。")
+            pixels.extend([int(color_char)] * run)
+        if len(pixels) != width:
+            raise PenSB3Error(f"RLE行{y}の幅が一致しません: {len(pixels)} != {width}")
+        decoded.append(pixels)
+    return decoded
+
+
+def _uid() -> str:
+    return uuid.uuid4().hex[:20]
+
+
+class _Blocks:
+    def __init__(self) -> None:
+        self.data: dict[str, dict[str, Any]] = {}
+
+    def add(
+        self,
+        opcode: str,
+        *,
+        parent: str | None = None,
+        inputs: dict[str, Any] | None = None,
+        fields: dict[str, Any] | None = None,
+        mutation: dict[str, Any] | None = None,
+        top_level: bool = False,
+    ) -> str:
+        block_id = _uid()
+        obj: dict[str, Any] = {
+            "opcode": opcode,
+            "next": None,
+            "parent": parent,
+            "inputs": inputs or {},
+            "fields": fields or {},
+            "shadow": False,
+            "topLevel": top_level,
+        }
+        if mutation is not None:
+            obj["mutation"] = mutation
+        if top_level:
+            obj["x"] = 30
+            obj["y"] = 30 + (len(self.data) % 5) * 140
+        self.data[block_id] = obj
+        return block_id
+
+    def connect(self, first: str, second: str) -> None:
+        self.data[first]["next"] = second
+        self.data[second]["parent"] = first
+
+    def chain(self, parent: str, block_ids: list[str]) -> None:
+        if not block_ids:
+            return
+        self.data[parent]["next"] = block_ids[0]
+        self.data[block_ids[0]]["parent"] = parent
+        for first, second in zip(block_ids, block_ids[1:]):
+            self.connect(first, second)
+
+    def substack(self, parent: str, name: str, first: str) -> None:
+        self.data[parent]["inputs"][name] = [2, first]
+        self.data[first]["parent"] = parent
+
+    def reporter(self, opcode: str, parent: str, *, fields=None, inputs=None) -> str:
+        return self.add(opcode, parent=parent, fields=fields, inputs=inputs)
+
+
+def _num(value: int | float | str, code: int = 4) -> list[Any]:
+    return [1, [code, str(value)]]
+
+
+def _reporter_input(block_id: str, shadow_code: int = 4, default: str = "0") -> list[Any]:
+    return [3, block_id, [shadow_code, str(default)]]
+
+
+def _mutation(proccode: str, arg_ids: list[str], arg_names: list[str], warp: bool) -> dict[str, Any]:
+    return {
+        "tagName": "mutation",
+        "children": [],
+        "proccode": proccode,
+        "argumentids": json.dumps(arg_ids, separators=(",", ":")),
+        "argumentnames": json.dumps(arg_names, ensure_ascii=False, separators=(",", ":")),
+        "argumentdefaults": json.dumps([""] * len(arg_ids), separators=(",", ":")),
+        "warp": "true" if warp else "false",
+    }
+
+
+def _add_procedure_header(
+    graph: _Blocks,
+    proccode: str,
+    arg_names: list[str],
+    *,
+    warp: bool,
+    top_level: bool,
+) -> tuple[str, str, list[str]]:
+    arg_ids = [_uid() for _ in arg_names]
+    definition = graph.add("procedures_definition", top_level=top_level)
+    prototype = graph.add(
+        "procedures_prototype",
+        parent=definition,
+        mutation=_mutation(proccode, arg_ids, arg_names, warp),
+    )
+    graph.data[definition]["inputs"]["custom_block"] = [2, prototype]
+    return definition, prototype, arg_ids
+
+
+def _arg(graph: _Blocks, parent: str, name: str) -> str:
+    return graph.reporter(
+        "argument_reporter_string_number", parent,
+        fields={"VALUE": [name, None]},
+    )
+
+
+def _variable(graph: _Blocks, parent: str, name: str, var_id: str) -> str:
+    return graph.reporter(
+        "data_variable", parent,
+        fields={"VARIABLE": [name, var_id]},
+    )
+
+
+def _binary_reporter(
+    graph: _Blocks,
+    parent: str,
+    opcode: str,
+    left_id: str,
+    right: list[Any],
+    *,
+    left_default: str = "0",
+) -> str:
+    return graph.reporter(
+        opcode, parent,
+        inputs={
+            "NUM1": _reporter_input(left_id, 4, left_default),
+            "NUM2": right,
+        },
+    )
+
+
+def _letter_of(
+    graph: _Blocks,
+    parent: str,
+    index_id: str,
+) -> str:
+    code_reporter = _arg(graph, parent, "code")
+    return graph.reporter(
+        "operator_letter_of", parent,
+        inputs={
+            "STRING": _reporter_input(code_reporter, 10, ""),
+            "LETTER": _reporter_input(index_id, 4, "1"),
+        },
+    )
+
+
+def _build_color_choice(
+    graph: _Blocks,
+    parent: str,
+    *,
+    progress_var: tuple[str, str],
+    row_var: tuple[str, str],
+) -> str:
+    """Build the 0=black, 1=white, 2=alternating-row gray color selection."""
+    def read_color_char(owner: str) -> str:
+        # Every Scratch reporter block may have exactly one parent/input slot.
+        progress = _variable(graph, owner, *progress_var)
+        offset = _binary_reporter(graph, owner, "operator_multiply", progress, _num(4))
+        char_index = graph.reporter(
+            "operator_add", owner,
+            inputs={"NUM1": _reporter_input(offset), "NUM2": _num(1)},
+        )
+        return _letter_of(graph, owner, char_index)
+
+    color_char = read_color_char(parent)
+    first_if = graph.add("control_if_else", parent=parent,
+                         inputs={"CONDITION": [2, "pending"]})
+    first_if_cond = graph.reporter(
+        "operator_equals", first_if,
+        inputs={"OPERAND1": _reporter_input(color_char, 10, "0"),
+                "OPERAND2": _num("0", 10)},
+    )
+    graph.data[first_if]["inputs"]["CONDITION"] = [2, first_if_cond]
+    black_first = graph.add("pen_setPenColorToColor", parent=first_if,
+                            inputs={"COLOR": _num("#000000", 9)})
+    second_if = graph.add("control_if_else", parent=first_if)
+    graph.data[first_if]["inputs"]["SUBSTACK"] = [2, black_first]
+    graph.data[first_if]["inputs"]["SUBSTACK2"] = [2, second_if]
+
+    color_char2 = read_color_char(second_if)
+    second_cond = graph.reporter(
+        "operator_equals", second_if,
+        inputs={"OPERAND1": _reporter_input(color_char2, 10, "0"),
+                "OPERAND2": _num("1", 10)},
+    )
+    graph.data[second_if]["inputs"]["CONDITION"] = [2, second_cond]
+    white = graph.add("pen_setPenColorToColor", parent=second_if,
+                      inputs={"COLOR": _num("#ffffff", 9)})
+    third_if = graph.add("control_if_else", parent=second_if)
+    graph.data[second_if]["inputs"]["SUBSTACK"] = [2, white]
+    graph.data[second_if]["inputs"]["SUBSTACK2"] = [2, third_if]
+
+    row = _variable(graph, third_if, *row_var)
+    parity = graph.reporter(
+        "operator_mod", third_if,
+        inputs={"NUM1": _reporter_input(row), "NUM2": _num(2)},
+    )
+    even = graph.reporter(
+        "operator_equals", third_if,
+        inputs={"OPERAND1": _reporter_input(parity), "OPERAND2": _num(0)},
+    )
+    graph.data[third_if]["inputs"]["CONDITION"] = [2, even]
+    gray_black = graph.add("pen_setPenColorToColor", parent=third_if,
+                           inputs={"COLOR": _num("#000000", 9)})
+    gray_white = graph.add("pen_setPenColorToColor", parent=third_if,
+                           inputs={"COLOR": _num("#ffffff", 9)})
+    graph.data[third_if]["inputs"]["SUBSTACK"] = [2, gray_black]
+    graph.data[third_if]["inputs"]["SUBSTACK2"] = [2, gray_white]
+    return first_if
+
