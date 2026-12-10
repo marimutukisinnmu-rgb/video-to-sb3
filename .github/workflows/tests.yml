@@ -44,6 +44,9 @@ jobs:
       - name: Check native Pen builder CLI
         run: python -m video_to_sb3 build-pen --help
 
+      - name: Build native Pen demo SB3
+        run: python tools/build_pen_demo.py
+
       - name: Build and validate SB3
         run: python tools/build_player.py
 
@@ -67,4 +70,5 @@ jobs:
           name: vtsb3-player
           path: |
             dist/vtsb3_player.sb3
+            dist/native_scratch_pen_demo.sb3
             dist/vtsb3_player_sources.zip
