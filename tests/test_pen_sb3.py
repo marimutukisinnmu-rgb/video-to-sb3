@@ -45,7 +45,8 @@ class PenFrameEncodingTests(unittest.TestCase):
         self.assertIn("/// ", code)
 
     def test_bw_threshold_and_downsampling(self):
-        rgb = bytes([0, 0, 0] * 4 + [255, 255, 255] * 4)
+        rgb = bytes([0, 0, 0] * 2 + [255, 255, 255] * 2 +
+                     [0, 0, 0] * 2 + [255, 255, 255] * 2)
         code = encode_pen_frame(rgb, 4, 2, palette="bw", threshold=128, scale=2)
         self.assertEqual(decode_pen_frame(code, 2, 1), [[0, 1]])
 
