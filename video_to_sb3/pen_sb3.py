@@ -970,3 +970,154 @@ def _validate_project(project: dict[str, Any], frame_count: int) -> None:
         raise PenSB3Error("フレーム描画ブロックにwarp=trueが設定されていません。")
 
 
+ension, WebGL, Canvas, PenSkin internals, or per-frame costumes are used.
+    The default scale=2 reduces 480x360 input to 240x180 and draws each sample
+    as a 2x2 Pen mark, matching the supplied 100% Pen reference resolution.
+    """
+    source = Path(input_path).expanduser().resolve()
+    output = Path(output_path).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"入力VTSB3ファイルがありません: {source}")
+    if source == output:
+        raise PenSB3Error("入力ファイルと出力ファイルに同じパスは指定できません。")
+    if output.exists() and not overwrite:
+        raise FileExistsError(f"出力ファイルがすでに存在します: {output}")
+    if (
+        not isinstance(every, int) or isinstance(every, bool) or every < 1
+        or not isinstance(scale, int) or isinstance(scale, bool) or scale < 1
+    ):
+        raise PenSB3Error("everyとscaleは1以上の整数で指定してください。")
+    if palette not in {"bw", "three-tone", "ordered"}:
+        raise PenSB3Error(f"未対応のPenパレットです: {palette}")
+    if not 0 <= threshold <= 255:
+        raise PenSB3Error("thresholdは0〜255で指定してください。")
+    if max_size_bytes is not None and max_size_bytes < 1:
+        raise PenSB3Error("max_size_bytesは1以上で指定してください。")
+    if max_project_json_bytes is not None and max_project_json_bytes < 1:
+        raise PenSB3Error("max_project_json_bytesは1以上で指定してください。")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=output.name + ".", suffix=".partial", dir=str(output.parent)
+    )
+    os.close(fd)
+    temporary = Path(temp_name)
+
+    try:
+        with VTSB3Reader(source) as reader:
+            header = reader.header
+            if header.width % scale or header.height % scale:
+                raise PenSB3Error("scaleはVTSB3の幅と高さを割り切れる値にしてください。")
+            output_width = header.width // scale
+            output_height = header.height // scale
+            pixel_size_x = STAGE_WIDTH // output_width if STAGE_WIDTH % output_width == 0 else 0
+            pixel_size_y = STAGE_HEIGHT // output_height if STAGE_HEIGHT % output_height == 0 else 0
+            if pixel_size_x < 1 or pixel_size_x != pixel_size_y:
+                raise PenSB3Error(
+                    f"入力{header.width}x{header.height}を480x360ステージに等倍比率で配置できません。"
+                )
+            if output_width > 999:
+                raise PenSB3Error("RLE形式では幅999ピクセルまでです。")
+            if header.fps / every > 30:
+                raise PenSB3Error(
+                    f"Scratchの画面更新目標は最大30 FPSです。入力FPS/every={float(header.fps / every):.3f}。"
+                    "--everyを増やして30 FPS以下にしてください。"
+                )
+            selected_count = (header.frame_count + every - 1) // every
+            fps = header.fps / every
+            video_data: list[str] = []
+            encoded_bytes = 0
+            last_report = -1
+            for frame_index, rgb in enumerate(reader.frames()):
+                if frame_index % every:
+                    continue
+                code = encode_pen_frame(
+                    rgb, header.width, header.height,
+                    palette=palette, threshold=threshold, scale=scale,
+                )
+                video_data.append(code)
+                encoded_bytes += len(code.encode("ascii"))
+                if max_project_json_bytes is not None:
+                    # JSON adds quotes and commas to each item. Keep a small reserve
+                    # for the fixed block graph so oversized projects fail early.
+                    approximate_json_size = encoded_bytes + 2 * len(video_data) + 128 * 1024
+                    if approximate_json_size > max_project_json_bytes:
+                        raise PenSB3Error(
+                            "動画データだけでScratchのproject.json上限に近づきました。"
+                            f"概算 {approximate_json_size:,} / {max_project_json_bytes:,} bytes。"
+                            " --scaleを大きくするか、--everyでフレームを間引いてください。"
+                        )
+                if progress_callback is not None and (
+                    frame_index + 1 == header.frame_count or frame_index - last_report >= 30
+                ):
+                    progress_callback(frame_index + 1, header.frame_count, encoded_bytes)
+                    last_report = frame_index
+            if len(video_data) != selected_count:
+                raise PenSB3Error(
+                    f"選択フレーム数が一致しません: {len(video_data)} != {selected_count}"
+                )
+
+            project, assets = _make_project(
+                video_data,
+                width=output_width,
+                height=output_height,
+                pixel_size=pixel_size_x,
+                fps=fps,
+                loop=loop,
+            )
+            _validate_project(project, selected_count)
+
+            with zipfile.ZipFile(
+                temporary, "w", compression=zipfile.ZIP_DEFLATED,
+                compresslevel=9, allowZip64=True,
+            ) as archive:
+                for filename, content in assets.items():
+                    archive.writestr(filename, content)
+                with archive.open("project.json", "w") as stream:
+                    encoder = json.JSONEncoder(
+                        ensure_ascii=False, separators=(",", ":"), check_circular=False
+                    )
+                    written_json = 0
+                    for part in encoder.iterencode(project):
+                        encoded_part = part.encode("utf-8")
+                        written_json += len(encoded_part)
+                        if max_project_json_bytes is not None and written_json > max_project_json_bytes:
+                            raise PenSB3Error(
+                                "project.jsonがScratchの上限を超えました: "
+                                f"> {max_project_json_bytes:,} bytes。"
+                                " --scaleを大きくするか、--everyでフレームを間引いてください。"
+                            )
+                        stream.write(encoded_part)
+
+        with zipfile.ZipFile(temporary, "r") as archive:
+            corrupt = archive.testzip()
+            if corrupt is not None:
+                raise PenSB3Error(f"SB3のアセットが破損しています: {corrupt}")
+            project_json_bytes = archive.getinfo("project.json").file_size
+            if max_project_json_bytes is not None and project_json_bytes > max_project_json_bytes:
+                raise PenSB3Error(
+                    "project.jsonが指定上限を超えました: "
+                    f"{project_json_bytes:,} > {max_project_json_bytes:,} bytes"
+                )
+            if max_size_bytes is not None and temporary.stat().st_size > max_size_bytes:
+                raise PenSB3Error(
+                    f"SB3が指定上限を超えました: {temporary.stat().st_size:,} > {max_size_bytes:,} bytes"
+                )
+
+        final_size = temporary.stat().st_size
+        os.replace(temporary, output)
+        return PenSB3Result(
+            output_path=output,
+            frame_count=selected_count,
+            width=output_width,
+            height=output_height,
+            fps=fps,
+            encoded_data_bytes=encoded_bytes,
+            project_json_bytes=project_json_bytes,
+            output_bytes=final_size,
+            palette=palette,
+            pixel_size=pixel_size_x,
+        )
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
