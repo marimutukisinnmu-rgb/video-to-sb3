@@ -425,3 +425,190 @@ def _build_color_choice(
     graph.data[third_if]["inputs"]["SUBSTACK2"] = [2, gray_white]
     return first_if
 
+D1": _reporter_input(parity), "OPERAND2": _num(0)},
+    )
+    graph.data[third_if]["inputs"]["CONDITION"] = [2, even]
+    gray_black = graph.add("pen_setPenColorToColor", parent=third_if,
+                           inputs={"COLOR": _num("#000000", 9)})
+    gray_white = graph.add("pen_setPenColorToColor", parent=third_if,
+                           inputs={"COLOR": _num("#ffffff", 9)})
+    graph.data[third_if]["inputs"]["SUBSTACK"] = [2, gray_black]
+    graph.data[third_if]["inputs"]["SUBSTACK2"] = [2, gray_white]
+    return first_if
+
+
+def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *, top_y: int) -> tuple[str, list[str]]:
+    definition, _prototype, arg_ids = _add_procedure_header(
+        graph, "draw frame width %s height %s pixel %s code %s",
+        ["width", "height", "pixel", "code"], warp=True, top_level=True,
+    )
+    graph.data[definition]["y"] = top_y
+    width_arg, height_arg, pixel_arg, code_arg = arg_ids
+
+    clear = graph.add("pen_clear", parent=definition)
+    pen_size = graph.add(
+        "pen_setPenSizeTo", parent=clear,
+        inputs={"SIZE": _reporter_input(_arg(graph, clear, "pixel"), 4, "1")},
+    )
+
+    progress_set = graph.add(
+        "data_setvariableto", parent=pen_size,
+        fields={"VARIABLE": ["encode progress", variable_ids["encode progress"]]},
+        inputs={"VALUE": _num(0)},
+    )
+    row_set = graph.add(
+        "data_setvariableto", parent=progress_set,
+        fields={"VARIABLE": ["row index", variable_ids["row index"]]},
+        inputs={"VALUE": _num(0)},
+    )
+
+    width_report = _arg(graph, row_set, "width")
+    pixel_report = _arg(graph, row_set, "pixel")
+    scaled_width = graph.reporter(
+        "operator_multiply", row_set,
+        inputs={"NUM1": _reporter_input(width_report), "NUM2": _reporter_input(pixel_report)},
+    )
+    left_x = graph.reporter(
+        "operator_divide", row_set,
+        inputs={"NUM1": _reporter_input(scaled_width), "NUM2": _num(-2)},
+    )
+    height_report = _arg(graph, row_set, "height")
+    scaled_height = graph.reporter(
+        "operator_multiply", row_set,
+        inputs={"NUM1": _reporter_input(height_report),
+                "NUM2": _reporter_input(_arg(graph, row_set, "pixel"))},
+    )
+    top_y_report = graph.reporter(
+        "operator_divide", row_set,
+        inputs={"NUM1": _reporter_input(scaled_height), "NUM2": _num(2)},
+    )
+    goto = graph.add(
+        "motion_gotoxy", parent=row_set,
+        inputs={"X": _reporter_input(left_x), "Y": _reporter_input(top_y_report)},
+    )
+
+    row_loop = graph.add("control_repeat", parent=goto)
+    row_times = _arg(graph, row_loop, "height")
+    graph.data[row_loop]["inputs"]["TIMES"] = _reporter_input(row_times, 6, "1")
+
+    # Inner loop: stop when the next four-character slot begins with '/'.
+    row_repeat_until = graph.add("control_repeat_until", parent=row_loop)
+    progress = _variable(graph, row_repeat_until, "encode progress", variable_ids["encode progress"])
+    four_progress = _binary_reporter(graph, row_repeat_until, "operator_multiply", progress, _num(4))
+    token_index = graph.reporter(
+        "operator_add", row_repeat_until,
+        inputs={"NUM1": _reporter_input(four_progress), "NUM2": _num(1)},
+    )
+    first_char = _letter_of(graph, row_repeat_until, token_index)
+    is_separator = graph.reporter(
+        "operator_equals", row_repeat_until,
+        inputs={"OPERAND1": _reporter_input(first_char, 10, "0"),
+                "OPERAND2": _num("/", 10)},
+    )
+    graph.data[row_repeat_until]["inputs"]["CONDITION"] = [2, is_separator]
+
+    color_choice = _build_color_choice(
+        graph, row_repeat_until,
+        progress_var=("encode progress", variable_ids["encode progress"]),
+        row_var=("row index", variable_ids["row index"]),
+    )
+    pen_down = graph.add("pen_penDown", parent=row_repeat_until)
+
+    # Read the three-digit span length from positions progress*4 + 2..4.
+    def run_digit_index(offset: int) -> str:
+        progress_for_digit = _variable(
+            graph, pen_down, "encode progress", variable_ids["encode progress"]
+        )
+        run_base_for_digit = _binary_reporter(
+            graph, pen_down, "operator_multiply", progress_for_digit, _num(4)
+        )
+        return graph.reporter(
+            "operator_add", pen_down,
+            inputs={"NUM1": _reporter_input(run_base_for_digit), "NUM2": _num(offset)},
+        )
+
+    index2 = run_digit_index(2)
+    index3 = run_digit_index(3)
+    index4 = run_digit_index(4)
+    digit2 = _letter_of(graph, pen_down, index2)
+    digit3 = _letter_of(graph, pen_down, index3)
+    digit4 = _letter_of(graph, pen_down, index4)
+    join_23 = graph.reporter(
+        "operator_join", pen_down,
+        inputs={"STRING1": _reporter_input(digit2, 10, "0"),
+                "STRING2": _reporter_input(digit3, 10, "0")},
+    )
+    join_234 = graph.reporter(
+        "operator_join", pen_down,
+        inputs={"STRING1": _reporter_input(join_23, 10, "00"),
+                "STRING2": _reporter_input(digit4, 10, "0")},
+    )
+    cell_for_run = _arg(graph, pen_down, "pixel")
+    scaled_run = graph.reporter(
+        "operator_multiply", pen_down,
+        inputs={"NUM1": _reporter_input(join_234, 10, "001"),
+                "NUM2": _reporter_input(cell_for_run)},
+    )
+    move = graph.add(
+        "motion_changexby", parent=pen_down,
+        inputs={"DX": _reporter_input(scaled_run)},
+    )
+    pen_up = graph.add("pen_penUp", parent=move)
+    progress_add = graph.add(
+        "data_changevariableby", parent=pen_up,
+        fields={"VARIABLE": ["encode progress", variable_ids["encode progress"]]},
+        inputs={"VALUE": _num(1)},
+    )
+    graph.substack(row_repeat_until, "SUBSTACK", color_choice)
+    graph.chain(color_choice, [pen_down])
+    graph.chain(pen_down, [move])
+    graph.chain(move, [pen_up, progress_add])
+    graph.substack(row_loop, "SUBSTACK", row_repeat_until)
+
+    # The separator itself occupies one four-character slot (/// + space).
+    row_separator_skip = graph.add(
+        "data_changevariableby", parent=row_loop,
+        fields={"VARIABLE": ["encode progress", variable_ids["encode progress"]]},
+        inputs={"VALUE": _num(1)},
+    )
+    row_left = _arg(graph, row_separator_skip, "width")
+    row_cell = _arg(graph, row_separator_skip, "pixel")
+    row_width = graph.reporter(
+        "operator_multiply", row_separator_skip,
+        inputs={"NUM1": _reporter_input(row_left), "NUM2": _reporter_input(row_cell)},
+    )
+    row_left_x = graph.reporter(
+        "operator_divide", row_separator_skip,
+        inputs={"NUM1": _reporter_input(row_width), "NUM2": _num(-2)},
+    )
+    reset_x = graph.add(
+        "motion_setx", parent=row_separator_skip,
+        inputs={"X": _reporter_input(row_left_x)},
+    )
+    y_step = graph.add(
+        "motion_changeyby", parent=reset_x,
+        inputs={"DY": _num(-1)},
+    )
+    # Scale vertical movement with pixel size.
+    y_step_size = _arg(graph, y_step, "pixel")
+    negative_y_step = graph.reporter(
+        "operator_multiply", y_step,
+        inputs={"NUM1": _reporter_input(y_step_size), "NUM2": _num(-1)},
+    )
+    graph.data[y_step]["inputs"]["DY"] = _reporter_input(negative_y_step)
+
+    row_add = graph.add(
+        "data_changevariableby", parent=row_loop,
+        fields={"VARIABLE": ["row index", variable_ids["row index"]]},
+        inputs={"VALUE": _num(1)},
+    )
+    graph.chain(row_repeat_until, [row_separator_skip])
+    graph.chain(row_separator_skip, [reset_x, y_step, row_add])
+    graph.chain(goto, [row_loop])
+    graph.chain(progress_set, [row_set, goto])
+    graph.chain(pen_size, [progress_set])
+    graph.chain(clear, [pen_size])
+    graph.chain(definition, [clear])
+
+    return definition, arg_ids
+
