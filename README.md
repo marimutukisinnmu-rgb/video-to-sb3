@@ -26,6 +26,15 @@ py -m video_to_sb3 restore output.vtsb3 -o restored.mkv
 
 ## 本家Scratch Penプレイヤーを生成する
 
+まず動作確認用の小さなデモSB3を生成するには:
+
+```powershell
+py tools/build_pen_demo.py
+```
+
+`dist\\native_scratch_pen_demo.sb3` が生成されます。本家Scratchに読み込んで、緑の旗で動くPen描画の確認に使えます。
+
+
 ```powershell
 py -m video_to_sb3 build-pen output.vtsb3 -o output_pen.sb3
 ```
