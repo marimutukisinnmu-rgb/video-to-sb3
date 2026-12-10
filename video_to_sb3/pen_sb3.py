@@ -612,3 +612,176 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
 
     return definition, arg_ids
 
+er(
+        "operator_multiply", y_step,
+        inputs={"NUM1": _reporter_input(y_step_size), "NUM2": _num(-1)},
+    )
+    graph.data[y_step]["inputs"]["DY"] = _reporter_input(negative_y_step)
+
+    row_add = graph.add(
+        "data_changevariableby", parent=row_loop,
+        fields={"VARIABLE": ["row index", variable_ids["row index"]]},
+        inputs={"VALUE": _num(1)},
+    )
+    graph.chain(row_repeat_until, [row_separator_skip])
+    graph.chain(row_separator_skip, [reset_x, y_step, row_add])
+    graph.chain(goto, [row_loop])
+    graph.chain(progress_set, [row_set, goto])
+    graph.chain(pen_size, [progress_set])
+    graph.chain(clear, [pen_size])
+    graph.chain(definition, [clear])
+
+    return definition, arg_ids
+
+
+def _call_mutation(proccode: str, arg_ids: list[str]) -> dict[str, Any]:
+    return {
+        "tagName": "mutation",
+        "children": [],
+        "proccode": proccode,
+        "argumentids": json.dumps(arg_ids, separators=(",", ":")),
+        "warp": "true",
+    }
+
+
+def _build_main_script(
+    graph: _Blocks,
+    variable_ids: dict[str, str],
+    list_id: str,
+    frame_count: int,
+    *,
+    output_width: int,
+    output_height: int,
+    pixel_size: int,
+    fps: Fraction,
+    loop: bool,
+    draw_arg_ids: list[str],
+) -> None:
+    event = graph.add("event_whenflagclicked", top_level=True)
+    clear = graph.add("pen_clear", parent=event)
+    set_frame = graph.add(
+        "data_setvariableto", parent=clear,
+        fields={"VARIABLE": ["frame", variable_ids["frame"]]},
+        inputs={"VALUE": _num(1)},
+    )
+
+    def build_repeat(parent: str) -> str:
+        repeat = graph.add("control_repeat", parent=parent)
+        graph.data[repeat]["inputs"]["TIMES"] = _num(frame_count, 6)
+        reset_timer = graph.add("sensing_resettimer", parent=repeat)
+        call = graph.add("procedures_call", parent=reset_timer,
+                         mutation=_call_mutation(
+                             "draw frame width %s height %s pixel %s code %s",
+                             draw_arg_ids,
+                         ))
+        frame_reporter = _variable(graph, call, "frame", variable_ids["frame"])
+        item = graph.reporter(
+            "data_itemoflist", call,
+            fields={"LIST": ["video data", list_id]},
+            inputs={"INDEX": _reporter_input(frame_reporter, 4, "1")},
+        )
+        graph.data[call]["inputs"] = {
+            draw_arg_ids[0]: _num(output_width, 10),
+            draw_arg_ids[1]: _num(output_height, 10),
+            draw_arg_ids[2]: _num(pixel_size, 4),
+            draw_arg_ids[3]: _reporter_input(item, 10, ""),
+        }
+        inc = graph.add(
+            "data_changevariableby", parent=call,
+            fields={"VARIABLE": ["frame", variable_ids["frame"]]},
+            inputs={"VALUE": _num(1)},
+        )
+        period = max(Fraction(1, 30), Fraction(1, 1) / fps)
+        wait_if = graph.add("control_if", parent=inc)
+        condition_timer = graph.reporter("sensing_timer", wait_if)
+        should_wait = graph.reporter(
+            "operator_lt", wait_if,
+            inputs={"OPERAND1": _reporter_input(condition_timer),
+                    "OPERAND2": _num(float(period))},
+        )
+        graph.data[wait_if]["inputs"]["CONDITION"] = [2, should_wait]
+        wait = graph.add("control_wait", parent=wait_if)
+        duration_timer = graph.reporter("sensing_timer", wait)
+        remaining = graph.reporter(
+            "operator_subtract", wait,
+            inputs={"NUM1": _num(float(period)),
+                    "NUM2": _reporter_input(duration_timer)},
+        )
+        graph.data[wait]["inputs"]["DURATION"] = _reporter_input(remaining)
+        graph.substack(wait_if, "SUBSTACK", wait)
+        graph.substack(repeat, "SUBSTACK", reset_timer)
+        graph.chain(reset_timer, [call])
+        graph.chain(call, [inc, wait_if])
+        return repeat
+
+    graph.chain(clear, [set_frame])
+    if loop:
+        forever = graph.add("control_forever", parent=set_frame)
+        reset_frame = graph.add(
+            "data_setvariableto", parent=forever,
+            fields={"VARIABLE": ["frame", variable_ids["frame"]]},
+            inputs={"VALUE": _num(1)},
+        )
+        repeat = build_repeat(reset_frame)
+        graph.substack(forever, "SUBSTACK", reset_frame)
+        graph.chain(reset_frame, [repeat])
+        graph.chain(set_frame, [forever])
+    else:
+        repeat = build_repeat(set_frame)
+        graph.chain(set_frame, [repeat])
+    graph.chain(event, [clear])
+
+
+def _repair_parent_links(blocks: dict[str, dict[str, Any]]) -> None:
+    """Rebuild parent pointers from Scratch block inputs and next connections."""
+    for parent_id, block in blocks.items():
+        next_id = block.get("next")
+        if next_id is not None:
+            if next_id not in blocks:
+                raise PenSB3Error(f"next接続先のブロックがありません: {parent_id} -> {next_id}")
+            blocks[next_id]["parent"] = parent_id
+
+        for input_name, value in block.get("inputs", {}).items():
+            if not isinstance(value, list) or len(value) < 2:
+                continue
+            # Scratch input type 2 is a statement/substack connection; type 3 is
+            # a reporter connection with an optional shadow fallback.
+            if value[0] not in (2, 3):
+                continue
+            child_id = value[1]
+            if isinstance(child_id, str):
+                if child_id not in blocks:
+                    raise PenSB3Error(
+                        f"入力{input_name}の接続先ブロックがありません: {parent_id} -> {child_id}"
+                    )
+                blocks[child_id]["parent"] = parent_id
+
+
+def _validate_block_graph(blocks: dict[str, dict[str, Any]]) -> None:
+    """Check graph links after parent repair, including single ownership."""
+    incoming: dict[str, list[str]] = {block_id: [] for block_id in blocks}
+    for block_id, block in blocks.items():
+        if block.get("topLevel"):
+            if block.get("parent") is not None:
+                raise PenSB3Error(f"トップレベルブロックにparentがあります: {block_id}")
+        elif block.get("parent") not in blocks:
+            raise PenSB3Error(f"親ブロックがありません: {block_id}")
+
+        next_id = block.get("next")
+        if next_id is not None:
+            if next_id not in blocks:
+                raise PenSB3Error(f"next接続先がありません: {block_id} -> {next_id}")
+            incoming[next_id].append(block_id)
+
+        for input_name, value in block.get("inputs", {}).items():
+            if not isinstance(value, list) or len(value) < 2 or value[0] not in (2, 3):
+                continue
+            child_id = value[1]
+            if isinstance(child_id, str):
+                if child_id not in blocks:
+                    raise PenSB3Error(
+                        f"入力{input_name}の接続先がありません: {block_id} -> {child_id}"
+                    )
+                if blocks[child_id].get("parent") != block_id:
+                    raise PenSB3Error(
+                        f"parent不整合: child={child_id}, expected={block_id}, "
