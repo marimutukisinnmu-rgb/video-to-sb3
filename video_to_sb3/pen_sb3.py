@@ -581,9 +581,17 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
         "operator_multiply", row_separator_skip,
         inputs={"NUM1": _reporter_input(row_left), "NUM2": _reporter_input(row_cell)},
     )
-    row_left_x = graph.reporter(
+    row_left_edge = graph.reporter(
         "operator_divide", row_separator_skip,
         inputs={"NUM1": _reporter_input(row_width), "NUM2": _num(-2)},
+    )
+    half_pixel_for_row = graph.reporter(
+        "operator_divide", row_separator_skip,
+        inputs={"NUM1": _reporter_input(_arg(graph, row_separator_skip, "pixel")), "NUM2": _num(2)},
+    )
+    row_left_x = graph.reporter(
+        "operator_add", row_separator_skip,
+        inputs={"NUM1": _reporter_input(row_left_edge), "NUM2": _reporter_input(half_pixel_for_row)},
     )
     reset_x = graph.add(
         "motion_setx", parent=row_separator_skip,
@@ -939,7 +947,7 @@ def _validate_project(project: dict[str, Any], frame_count: int) -> None:
         "procedures_call", "pen_clear", "pen_setPenSizeTo", "pen_setPenColorToColor",
         "pen_penDown", "pen_penUp", "motion_gotoxy", "motion_changexby",
         "motion_setx", "motion_changeyby", "control_repeat", "control_repeat_until",
-        "control_if", "control_wait", "sensing_resettimer", "sensing_timer",
+        "control_if", "control_if_else", "control_wait", "sensing_resettimer", "sensing_timer",
         "operator_subtract", "operator_lt",
     }
     missing = required - opcodes
