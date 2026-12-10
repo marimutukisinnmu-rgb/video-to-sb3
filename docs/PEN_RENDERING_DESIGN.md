@@ -57,16 +57,16 @@ The custom procedure receives output width, output height, pixel size, and the f
 
 1. Clear the old Pen image.
 2. Set Pen size to the pixel size.
-3. Move to the first row's top-left position.
+3. Move to the center of the first pixel cell in the top row.
 4. Repeat once per row:
    - Read the color code at `progress * 4 + 1`.
    - Select black, white, or the alternating-row middle tone.
-   - Lower the Pen, read the three run-length digits, move horizontally by `run length × pixel size`, and raise the Pen.
+   - Lower the Pen, read the three run-length digits, move horizontally by `(run length - 1) × pixel size`, and raise the Pen. While the Pen is up, advance one pixel cell to the next run's center.
    - Increment the token position after each run.
    - When the next slot begins with `/`, skip the four-character row separator, reset X, move Y down by one pixel row, and increment the row index.
 5. Return to the outer playback script after the complete frame has been drawn.
 
-The row-separator handling is inside the outer row loop. This matters: moving to the next row must happen after every row, not after the entire frame.
+The row-separator handling is inside the outer row loop. This matters: moving to the next row must happen after every row, not after the entire frame. Each run is drawn center-to-center: a length-1 run stamps one point, and adjacent runs never connect in the previous color because X advances with Pen up.
 
 ## Warp and frame pacing
 
