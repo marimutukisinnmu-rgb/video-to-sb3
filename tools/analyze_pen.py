@@ -101,10 +101,11 @@ def analyze_vtsb3(
     average_encoded = statistics.fmean(encoded_sizes)
     estimated_data_bytes = math.ceil(average_encoded * selected_count)
     estimated_json_bytes = estimated_data_bytes + selected_count * 3 + PROJECT_JSON_FIXED_RESERVE
-    # 5 command blocks per run (set color, pen down, move, pen up, counter increment)
-    # plus 4 row-maintenance blocks and a small fixed overhead. Reporter evaluations
-    # are not included, so this is a lower-bound command count, not a VM cost estimate.
-    command_blocks_per_frame = average_spans * 5 + output_height * 4 + 8
+    # 6 command blocks per run: set color, pen down, move, pen up, advance to the
+    # next pixel center, and increment the RLE token counter. Add row maintenance
+    # and fixed overhead. Reporter evaluations are excluded, so this remains a
+    # lower-bound command count rather than a VM cost estimate.
+    command_blocks_per_frame = average_spans * 6 + output_height * 4 + 8
     pixel_size_x = 480 // output_width if output_width and 480 % output_width == 0 else 0
     pixel_size_y = 360 // output_height if output_height and 360 % output_height == 0 else 0
     stage_fit = pixel_size_x > 0 and pixel_size_x == pixel_size_y
