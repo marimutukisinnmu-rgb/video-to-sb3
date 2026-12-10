@@ -54,7 +54,7 @@ py -m video_to_sb3 build-pen output.vtsb3 -o output_pen.sb3
 | `--palette` | three-tone | `bw`、`three-tone`、`ordered` |
 | `--threshold` | 128 | `bw` の白黒しきい値（0〜255） |
 | `--loop` | off | 最後まで再生したら先頭へ戻る |
-| `--max-project-json-mib` | 5 | project.jsonのサイズ上限（MiB） |
+| `--max-project-json-mib` | 未指定 | project.jsonのサイズ上限。未指定なら5,000,000 bytes |
 | `--no-project-json-limit` | off | project.json上限を解除（オフライン版向け） |
 
 例:
