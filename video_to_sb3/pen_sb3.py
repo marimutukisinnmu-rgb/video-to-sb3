@@ -87,7 +87,7 @@ def _quantize_rgb(
             pixels = pixels.reshape(
                 out_height, scale, out_width, scale, 3
             )
-            pixels = np.rint(pixels.astype(np.float64).mean(axis=(1, 3))).astype(np.uint8)
+            pixels = np.floor(pixels.astype(np.float64).mean(axis=(1, 3)) + 0.5).astype(np.uint8)
         # Integer BT.601 luma approximation, matching the usual RGB-to-gray weighting.
         p = pixels.astype(np.uint16)
         luma = ((p[:, :, 0] * 77 + p[:, :, 1] * 150 + p[:, :, 2] * 29) >> 8).astype(np.uint8)
