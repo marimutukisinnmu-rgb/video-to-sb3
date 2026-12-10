@@ -7,6 +7,7 @@ from pathlib import Path
 from .converter import ConversionError, convert_video, probe_video
 from .restore import RestorationError, restore_to_mkv, restore_to_raw
 from .scratch_sb3 import ScratchSB3Error, build_native_scratch_sb3
+from .pen_sb3 import PenSB3Error, build_pen_sb3
 
 
 def _positive_int(value: str) -> int:
@@ -109,6 +110,88 @@ def build_scratch_main(argv: list[str]) -> int:
         return 2
 
 
+
+def build_pen_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="video-to-sb3 build-pen",
+        description="VTSB3から本家ScratchのPen拡張だけで動くSB3を生成します。",
+    )
+    parser.add_argument("input", type=Path, help="入力VTSB3ファイル")
+    parser.add_argument("-o", "--output", type=Path, required=True, help="出力SB3ファイル")
+    parser.add_argument("--scale", type=_positive_int, default=2,
+                        help="平均縮小率（既定: 2。480x360を240x180にする）")
+    parser.add_argument("--every", type=_positive_int, default=1,
+                        help="何フレームごとに1枚採用するか（既定: 1）")
+    parser.add_argument("--palette", choices=("bw", "three-tone", "ordered"),
+                        default="three-tone", help="Pen用の白黒/3階調/ディザ方式")
+    parser.add_argument("--threshold", type=int, default=128,
+                        help="bwパレットの白黒しきい値（0〜255、既定: 128）")
+    parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭に戻る")
+    parser.add_argument("--overwrite", action="store_true", help="既存の出力を上書きする")
+    parser.add_argument("--max-size-mib", type=_positive_int,
+                        help="SB3全体のサイズ上限（MiB）")
+    parser.add_argument("--max-project-json-mib", type=_positive_int, default=5,
+                        help="project.jsonのサイズ上限（MiB、既定: 5）")
+    parser.add_argument("--no-project-json-limit", action="store_true",
+                        help="project.jsonの上限を解除する（Scratchオフライン版向け）")
+    args = parser.parse_args(argv)
+
+    if not 0 <= args.threshold <= 255:
+        parser.error("--thresholdは0〜255で指定してください。")
+
+    output = args.output.expanduser().resolve()
+    max_size = args.max_size_mib * 1024 * 1024 if args.max_size_mib else None
+    project_limit = (
+        None if args.no_project_json_limit
+        else args.max_project_json_mib * 1024 * 1024
+    )
+    last_printed = -1
+
+    def progress(decoded: int, total: int, encoded_bytes: int) -> None:
+        nonlocal last_printed
+        if decoded == total or decoded - last_printed >= 30:
+            print(
+                f"\rPen用データ生成中: {decoded:,}/{total:,} source frames"
+                f" | RLE {encoded_bytes:,} bytes",
+                end="", file=sys.stderr, flush=True,
+            )
+            last_printed = decoded
+
+    try:
+        result = build_pen_sb3(
+            args.input,
+            output,
+            palette=args.palette,
+            threshold=args.threshold,
+            scale=args.scale,
+            every=args.every,
+            loop=args.loop,
+            overwrite=args.overwrite,
+            max_size_bytes=max_size,
+            max_project_json_bytes=project_limit,
+            progress_callback=progress,
+        )
+        print("\n生成完了")
+        print(f"SB3: {result.output_path}")
+        print(f"サイズ: {result.output_bytes:,} bytes ({result.output_bytes / 1048576:.2f} MiB)")
+        print(f"project.json: {result.project_json_bytes:,} bytes")
+        print(f"動画データ: {result.encoded_data_bytes:,} bytes")
+        print(f"フレーム数: {result.frame_count:,}")
+        print(f"描画解像度: {result.width} x {result.height}")
+        print(f"Penサイズ: {result.pixel_size}")
+        print(f"再生FPS: {float(result.fps):.3f}")
+        print(f"パレット: {result.palette}")
+        print("拡張機能: Penのみ")
+        print("動画フレーム用コスチューム: 0")
+        print("再生: 緑の旗")
+        if args.no_project_json_limit:
+            print("注意: project.json上限は解除されています。Scratch Web版では読み込めない可能性があります。")
+        return 0
+    except (PenSB3Error, OSError, ValueError) as exc:
+        print(f"\nエラー: {exc}", file=sys.stderr)
+        return 2
+
+
 def restore_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="video-to-sb3 restore",
@@ -158,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
         return restore_main(argv[1:])
     if argv and argv[0] == "build-scratch":
         return build_scratch_main(argv[1:])
+    if argv and argv[0] == "build-pen":
+        return build_pen_main(argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(argv)
