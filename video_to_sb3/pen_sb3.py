@@ -444,9 +444,18 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
         "operator_multiply", row_set,
         inputs={"NUM1": _reporter_input(width_report), "NUM2": _reporter_input(pixel_report)},
     )
-    left_x = graph.reporter(
+    left_edge = graph.reporter(
         "operator_divide", row_set,
         inputs={"NUM1": _reporter_input(scaled_width), "NUM2": _num(-2)},
+    )
+    pixel_for_x_offset = _arg(graph, row_set, "pixel")
+    half_pixel_x = graph.reporter(
+        "operator_divide", row_set,
+        inputs={"NUM1": _reporter_input(pixel_for_x_offset), "NUM2": _num(2)},
+    )
+    left_x = graph.reporter(
+        "operator_add", row_set,
+        inputs={"NUM1": _reporter_input(left_edge), "NUM2": _reporter_input(half_pixel_x)},
     )
     height_report = _arg(graph, row_set, "height")
     scaled_height = graph.reporter(
@@ -454,9 +463,18 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
         inputs={"NUM1": _reporter_input(height_report),
                 "NUM2": _reporter_input(_arg(graph, row_set, "pixel"))},
     )
-    top_y_report = graph.reporter(
+    top_edge = graph.reporter(
         "operator_divide", row_set,
         inputs={"NUM1": _reporter_input(scaled_height), "NUM2": _num(2)},
+    )
+    pixel_for_y_offset = _arg(graph, row_set, "pixel")
+    half_pixel_y = graph.reporter(
+        "operator_divide", row_set,
+        inputs={"NUM1": _reporter_input(pixel_for_y_offset), "NUM2": _num(2)},
+    )
+    top_y_report = graph.reporter(
+        "operator_subtract", row_set,
+        inputs={"NUM1": _reporter_input(top_edge), "NUM2": _reporter_input(half_pixel_y)},
     )
     goto = graph.add(
         "motion_gotoxy", parent=row_set,
@@ -520,9 +538,13 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
                 "STRING2": _reporter_input(digit4, 10, "0")},
     )
     cell_for_run = _arg(graph, pen_down, "pixel")
+    run_minus_one = graph.reporter(
+        "operator_subtract", pen_down,
+        inputs={"NUM1": _reporter_input(join_234, 10, "001"), "NUM2": _num(1)},
+    )
     scaled_run = graph.reporter(
         "operator_multiply", pen_down,
-        inputs={"NUM1": _reporter_input(join_234, 10, "001"),
+        inputs={"NUM1": _reporter_input(run_minus_one),
                 "NUM2": _reporter_input(cell_for_run)},
     )
     move = graph.add(
@@ -530,15 +552,21 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
         inputs={"DX": _reporter_input(scaled_run)},
     )
     pen_up = graph.add("pen_penUp", parent=move)
+    advance_x = graph.add(
+        "motion_changexby", parent=pen_up,
+        inputs={"DX": _reporter_input(_arg(graph, pen_up, "pixel"))},
+    )
     progress_add = graph.add(
-        "data_changevariableby", parent=pen_up,
+        "data_changevariableby", parent=advance_x,
         fields={"VARIABLE": ["encode progress", variable_ids["encode progress"]]},
         inputs={"VALUE": _num(1)},
     )
     graph.substack(row_repeat_until, "SUBSTACK", color_choice)
     graph.chain(color_choice, [pen_down])
     graph.chain(pen_down, [move])
-    graph.chain(move, [pen_up, progress_add])
+    graph.chain(move, [pen_up])
+    graph.chain(pen_up, [advance_x])
+    graph.chain(advance_x, [progress_add])
     graph.substack(row_loop, "SUBSTACK", row_repeat_until)
 
     # The separator itself occupies one four-character slot (/// + space).
