@@ -4,10 +4,13 @@ from .converter import ConversionResult, VideoInfo, convert_video, probe_video
 from .restore import RestorationError, RestorationResult, restore_to_mkv, restore_to_raw
 from .player import DEFAULT_EXTENSION_URL, build_player_sb3, build_project_json
 from .scratch_sb3 import ScratchSB3Error, build_native_scratch_sb3
+from .pen_sb3 import PenSB3Error, PenSB3Result, build_pen_sb3, decode_pen_frame, encode_pen_frame
 
 __all__ = [
     "ConversionResult",
     "DEFAULT_EXTENSION_URL",
+    "PenSB3Error",
+    "PenSB3Result",
     "RestorationError",
     "RestorationResult",
     "ScratchSB3Error",
@@ -16,6 +19,9 @@ __all__ = [
     "VTSB3Writer",
     "VideoInfo",
     "build_native_scratch_sb3",
+    "build_pen_sb3",
+    "decode_pen_frame",
+    "encode_pen_frame",
     "build_player_sb3",
     "build_project_json",
     "convert_video",
@@ -23,4 +29,4 @@ __all__ = [
     "restore_to_mkv",
     "restore_to_raw",
 ]
-__version__ = "0.4.0"
+__version__ = "0.5.0"
