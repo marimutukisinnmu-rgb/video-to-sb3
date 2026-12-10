@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 from video_to_sb3.container import VTSB3Reader
 from video_to_sb3.pen_sb3 import encode_pen_frame
 
-SCRATCH_PROJECT_JSON_LIMIT = 5 * 1024 * 1024
+SCRATCH_PROJECT_JSON_LIMIT = 5_000_000
 PROJECT_JSON_FIXED_RESERVE = 128 * 1024
 
 
