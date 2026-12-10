@@ -41,6 +41,9 @@ jobs:
       - name: Compile Python modules
         run: python -m compileall -q video_to_sb3 tools tests
 
+      - name: Check native Pen builder CLI
+        run: python -m video_to_sb3 build-pen --help
+
       - name: Build and validate SB3
         run: python tools/build_player.py
 
