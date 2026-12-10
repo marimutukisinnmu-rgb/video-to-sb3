@@ -930,7 +930,9 @@ def _validate_project(project: dict[str, Any], frame_count: int) -> None:
         "event_whenflagclicked", "procedures_definition", "procedures_prototype",
         "procedures_call", "pen_clear", "pen_setPenSizeTo", "pen_setPenColorToColor",
         "pen_penDown", "pen_penUp", "motion_gotoxy", "motion_changexby",
-        "control_repeat", "control_repeat_until", "control_wait",
+        "motion_setx", "motion_changeyby", "control_repeat", "control_repeat_until",
+        "control_if", "control_wait", "sensing_resettimer", "sensing_timer",
+        "operator_subtract", "operator_lt",
     }
     missing = required - opcodes
     if missing:
