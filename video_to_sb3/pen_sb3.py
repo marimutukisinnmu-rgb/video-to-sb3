@@ -27,7 +27,7 @@ TRANSPARENT_SPRITE_SVG = (
 )
 
 ProgressCallback = Callable[[int, int, int], None]
-DEFAULT_PROJECT_JSON_LIMIT = 5 * 1024 * 1024
+DEFAULT_PROJECT_JSON_LIMIT = 5_000_000
 
 
 class PenSB3Error(ValueError):
