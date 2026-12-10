@@ -7,7 +7,7 @@ from pathlib import Path
 from .converter import ConversionError, convert_video, probe_video
 from .restore import RestorationError, restore_to_mkv, restore_to_raw
 from .scratch_sb3 import ScratchSB3Error, build_native_scratch_sb3
-from .pen_sb3 import PenSB3Error, build_pen_sb3
+from .pen_sb3 import DEFAULT_PROJECT_JSON_LIMIT, PenSB3Error, build_pen_sb3
 
 
 def _positive_int(value: str) -> int:
@@ -130,8 +130,8 @@ def build_pen_main(argv: list[str]) -> int:
     parser.add_argument("--overwrite", action="store_true", help="既存の出力を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
                         help="SB3全体のサイズ上限（MiB）")
-    parser.add_argument("--max-project-json-mib", type=_positive_int, default=5,
-                        help="project.jsonのサイズ上限（MiB、既定: 5）")
+    parser.add_argument("--max-project-json-mib", type=_positive_int,
+                        help="project.jsonのサイズ上限（MiB。既定はScratch Webの5,000,000 bytes）")
     parser.add_argument("--no-project-json-limit", action="store_true",
                         help="project.jsonの上限を解除する（Scratchオフライン版向け）")
     args = parser.parse_args(argv)
@@ -144,6 +144,8 @@ def build_pen_main(argv: list[str]) -> int:
     project_limit = (
         None if args.no_project_json_limit
         else args.max_project_json_mib * 1024 * 1024
+        if args.max_project_json_mib is not None
+        else DEFAULT_PROJECT_JSON_LIMIT
     )
     last_printed = -1
 
