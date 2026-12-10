@@ -20,6 +20,7 @@ FILES = (
     "extensions/vtsb3_decoder.js",
     "tools/analyze_pen.py",
     "tools/build_player.py",
+    "tools/build_pen_demo.py",
     "tools/build_scratch_sb3.py",
     "tools/serve_player.py",
     "tools/build_source_archive.py",
