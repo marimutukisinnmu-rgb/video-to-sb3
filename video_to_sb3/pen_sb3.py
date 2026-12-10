@@ -86,7 +86,8 @@ def _quantize_rgb(
         if scale > 1:
             pixels = pixels.reshape(
                 out_height, scale, out_width, scale, 3
-            ).astype(np.uint32).mean(axis=(1, 3)).astype(np.uint8)
+            )
+            pixels = np.rint(pixels.astype(np.float64).mean(axis=(1, 3))).astype(np.uint8)
         # Integer BT.601 luma approximation, matching the usual RGB-to-gray weighting.
         p = pixels.astype(np.uint16)
         luma = ((p[:, :, 0] * 77 + p[:, :, 1] * 150 + p[:, :, 2] * 29) >> 8).astype(np.uint8)
@@ -119,7 +120,8 @@ def _quantize_rgb(
                     total_g += rgb[offset + 1]
                     total_b += rgb[offset + 2]
             count = scale * scale
-            r, g, b = total_r // count, total_g // count, total_b // count
+            half = count // 2
+            r, g, b = (total_r + half) // count, (total_g + half) // count, (total_b + half) // count
             luma = (77 * r + 150 * g + 29 * b) >> 8
             if palette == "bw":
                 value = int(luma >= threshold)
