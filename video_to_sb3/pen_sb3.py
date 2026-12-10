@@ -191,7 +191,20 @@ def decode_pen_frame(code: str, width: int, height: int) -> list[list[int]]:
         pixels: list[int] = []
         for pos in range(0, len(row), 4):
             color_char = row[pos]
-            if color_char no
+            if color_char not in "012":
+                raise PenSB3Error(f"RLE行{y}に不正な色コードがあります: {color_char}")
+            run_text = row[pos + 1:pos + 4]
+            if not run_text.isdigit():
+                raise PenSB3Error(f"RLE行{y}に不正なラン長があります: {run_text}")
+            run = int(run_text)
+            if run < 1:
+                raise PenSB3Error("RLEのラン長は1以上である必要があります。")
+            pixels.extend([int(color_char)] * run)
+        if len(pixels) != width:
+            raise PenSB3Error(f"RLE行{y}の幅が一致しません: {len(pixels)} != {width}")
+        decoded.append(pixels)
+    return decoded
+
 
 def _uid() -> str:
     return uuid.uuid4().hex[:20]
