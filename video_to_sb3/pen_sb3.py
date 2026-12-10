@@ -998,9 +998,6 @@ def build_pen_sb3(
     The default scale=2 reduces 480x360 input to 240x180 and draws each sample
     as a 2x2 Pen mark, matching the supplied 100% Pen reference resolution.
     """
-    The default scale=2 reduces 480x360 input to 240x180 and draws each sample
-    as a 2x2 Pen mark, matching the supplied 100% Pen reference resolution.
-    """
     source = Path(input_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
     if not source.is_file():
