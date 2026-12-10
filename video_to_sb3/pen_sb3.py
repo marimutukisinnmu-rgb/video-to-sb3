@@ -785,3 +785,188 @@ def _validate_block_graph(blocks: dict[str, dict[str, Any]]) -> None:
                 if blocks[child_id].get("parent") != block_id:
                     raise PenSB3Error(
                         f"parent不整合: child={child_id}, expected={block_id}, "
+  f"actual={blocks[child_id].get('parent')}, input={input_name}, "
+                        f"child_opcode={blocks[child_id].get('opcode')}"
+                    )
+                incoming[child_id].append(block_id)
+
+    # Scratch reporters and statements may only be connected to one parent slot.
+    for block_id, parents in incoming.items():
+        if blocks[block_id].get("topLevel"):
+            if parents:
+                raise PenSB3Error(f"トップレベルブロックが他のブロックに接続されています: {block_id}")
+        elif len(parents) != 1:
+            raise PenSB3Error(
+                f"ブロックの接続数が1ではありません: {block_id} "
+                f"({blocks[block_id].get('opcode')}), count={len(parents)}"
+            )
+
+    # Ensure there are no accidental cycles in next/input links.
+    state: dict[str, int] = {}
+    def visit(block_id: str) -> None:
+        mark = state.get(block_id, 0)
+        if mark == 1:
+            raise PenSB3Error(f"ブロック接続に循環があります: {block_id}")
+        if mark == 2:
+            return
+        state[block_id] = 1
+        block = blocks[block_id]
+        children: list[str] = []
+        if block.get("next"):
+            children.append(block["next"])
+        for value in block.get("inputs", {}).values():
+            if isinstance(value, list) and len(value) >= 2 and value[0] in (2, 3):
+                if isinstance(value[1], str):
+                    children.append(value[1])
+        for child in children:
+            visit(child)
+        state[block_id] = 2
+
+    for block_id in blocks:
+        visit(block_id)
+
+
+def _make_project(
+    video_data: list[str],
+    *,
+    width: int,
+    height: int,
+    pixel_size: int,
+    fps: Fraction,
+    loop: bool,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    graph = _Blocks()
+    variable_ids = {
+        "frame": _uid(),
+        "encode progress": _uid(),
+        "row index": _uid(),
+    }
+    list_id = _uid()
+    draw_definition, draw_arg_ids = _build_play_frame_procedure(
+        graph, variable_ids, top_y=30
+    )
+    _build_main_script(
+        graph, variable_ids, list_id, len(video_data),
+        output_width=width, output_height=height, pixel_size=pixel_size,
+        fps=fps, loop=loop, draw_arg_ids=draw_arg_ids,
+    )
+    _repair_parent_links(graph.data)
+    _validate_block_graph(graph.data)
+
+    stage_asset_id = hashlib.md5(BLANK_STAGE_SVG).hexdigest()
+    sprite_asset_id = hashlib.md5(TRANSPARENT_SPRITE_SVG).hexdigest()
+    stage = {
+        "isStage": True,
+        "name": "Stage",
+        "variables": {},
+        "lists": {list_id: ["video data", video_data]},
+        "broadcasts": {},
+        "blocks": {},
+        "comments": {},
+        "currentCostume": 0,
+        "costumes": [{
+            "name": "backdrop1",
+            "bitmapResolution": 1,
+            "dataFormat": "svg",
+            "assetId": stage_asset_id,
+            "md5ext": f"{stage_asset_id}.svg",
+            "rotationCenterX": 240,
+            "rotationCenterY": 180,
+        }],
+        "sounds": [],
+        "volume": 100,
+        "layerOrder": 0,
+        "tempo": 60,
+        "videoTransparency": 50,
+        "videoState": "on",
+        "textToSpeechLanguage": None,
+    }
+    stage["variables"] = {
+        variable_ids["frame"]: ["frame", 1],
+        variable_ids["encode progress"]: ["encode progress", 0],
+        variable_ids["row index"]: ["row index", 0],
+    }
+    sprite = {
+        "isStage": False,
+        "name": "Pen Video",
+        "variables": {},
+        "lists": {},
+        "broadcasts": {},
+        "blocks": graph.data,
+        "comments": {},
+        "currentCostume": 0,
+        "costumes": [{
+            "name": "transparent",
+            "bitmapResolution": 1,
+            "dataFormat": "svg",
+            "assetId": sprite_asset_id,
+            "md5ext": f"{sprite_asset_id}.svg",
+            "rotationCenterX": 0.5,
+            "rotationCenterY": 0.5,
+        }],
+        "sounds": [],
+        "volume": 100,
+        "layerOrder": 1,
+        "visible": False,
+        "x": 0,
+        "y": 0,
+        "size": 100,
+        "direction": 90,
+        "draggable": False,
+        "rotationStyle": "all around",
+    }
+    project = {
+        "targets": [stage, sprite],
+        "monitors": [],
+        "extensions": ["pen"],
+        "meta": {
+            "semver": "3.0.0",
+            "vm": PROJECT_VM_VERSION,
+            "agent": "video-to-sb3 native Scratch Pen renderer",
+        },
+    }
+    assets = {
+        f"{stage_asset_id}.svg": BLANK_STAGE_SVG,
+        f"{sprite_asset_id}.svg": TRANSPARENT_SPRITE_SVG,
+    }
+    return project, assets
+
+
+def _validate_project(project: dict[str, Any], frame_count: int) -> None:
+    if project.get("extensions") != ["pen"]:
+        raise PenSB3Error("生成したSB3にPen以外の拡張が含まれています。")
+    if project.get("meta", {}).get("vm") != PROJECT_VM_VERSION:
+        raise PenSB3Error("SB3のVMメタデータが不正です。")
+    targets = project.get("targets", [])
+    if len(targets) != 2 or not targets[0].get("isStage") or targets[1].get("isStage"):
+        raise PenSB3Error("SB3のターゲット構造が不正です。")
+    stage, sprite = targets
+    if len(stage.get("lists", {})) != 1:
+        raise PenSB3Error("SB3の動画データリストがありません。")
+    if len(sprite.get("costumes", [])) != 1:
+        raise PenSB3Error("Penプレイヤーには動画コスチュームを作成できません。")
+    data = next(iter(stage["lists"].values()))
+    if data[0] != "video data" or len(data[1]) != frame_count:
+        raise PenSB3Error("SB3の動画フレーム数が一致しません。")
+    blocks = sprite.get("blocks", {})
+    opcodes = {block.get("opcode") for block in blocks.values()}
+    required = {
+        "event_whenflagclicked", "procedures_definition", "procedures_prototype",
+        "procedures_call", "pen_clear", "pen_setPenSizeTo", "pen_setPenColorToColor",
+        "pen_penDown", "pen_penUp", "motion_gotoxy", "motion_changexby",
+        "control_repeat", "control_repeat_until", "control_wait",
+    }
+    missing = required - opcodes
+    if missing:
+        raise PenSB3Error(f"SB3に必要なScratchブロックがありません: {sorted(missing)}")
+    forbidden = {"vtsb3player", "operator_webgl", "operator_canvas"}
+    if opcodes & forbidden:
+        raise PenSB3Error("TurboWarp専用・ブラウザーAPI依存ブロックが混入しています。")
+    _validate_block_graph(blocks)
+    if not any(
+        b.get("opcode") == "procedures_prototype" and b.get("mutation", {}).get("warp") == "true"
+        for b in blocks.values()
+    ):
+        raise PenSB3Error("フレーム描画ブロックにwarp=trueが設定されていません。")
+
+
