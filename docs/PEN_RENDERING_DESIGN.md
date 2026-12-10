@@ -86,7 +86,7 @@ The output FPS is source FPS divided by `--every`. Output above 30 FPS is reject
 
 The standard Scratch Pen extension cannot open an arbitrary local `.vtsb3` file. For a self-contained SB3, frame data must be embedded in the project list.
 
-Scratch Web limits the uncompressed `project.json` to 5 MB. The builder defaults to a 5 MiB project JSON limit and writes to a temporary file, so a size-limit failure does not leave a partial output. `--no-project-json-limit` is available for offline-editor experiments only; large projects still require sufficient memory.
+Scratch Web limits the uncompressed `project.json` to 5 MB (5,000,000 bytes). The builder uses this exact default limit and writes to a temporary file, so a size-limit failure does not leave a partial output. `--no-project-json-limit` is available for offline-editor experiments only; large projects still require sufficient memory.
 
 Use `tools/analyze_pen.py` to estimate RLE bytes, row spans, Pen command blocks, and `project.json` size before generating. Its result is sampled and approximate unless `--sample-every 1` is selected. The command-block count excludes reporter evaluations and is not a VM performance benchmark.
 
