@@ -8,6 +8,7 @@ from .converter import ConversionError, convert_video, probe_video
 from .restore import RestorationError, restore_to_mkv, restore_to_raw
 from .scratch_sb3 import ScratchSB3Error, build_native_scratch_sb3
 from .pen_sb3 import DEFAULT_PROJECT_JSON_LIMIT, PenSB3Error, build_pen_sb3
+from .pipeline import convert_video_to_pen_sb3
 
 
 def _positive_int(value: str) -> int:
@@ -194,6 +195,133 @@ def build_pen_main(argv: list[str]) -> int:
         return 2
 
 
+
+def convert_pen_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="video-to-sb3 convert-pen",
+        description=(
+            "入力動画から一時VTSB3を経由して、本家Scratch Pen SB3まで一括生成します。"
+        ),
+    )
+    parser.add_argument("input", type=Path, help="入力動画（MP4 / MOV / WebMなど）")
+    parser.add_argument("-o", "--output", type=Path, required=True, help="出力SB3ファイル")
+    parser.add_argument("--width", type=_positive_int, default=480, help="VTSB3の幅（既定: 480）")
+    parser.add_argument("--height", type=_positive_int, default=360, help="VTSB3の高さ（既定: 360）")
+    parser.add_argument("--fps", type=_fps_value, default=Fraction(30, 1), help="VTSB3のFPS（既定: 30）")
+    parser.add_argument("--fit", choices=("contain", "cover", "stretch"), default="contain",
+                        help="画面比率（既定: contain）")
+    parser.add_argument("--keyframe-interval", type=_positive_int, default=30,
+                        help="VTSB3の最大キーフレーム間隔（既定: 30）")
+    parser.add_argument("--compression-level", type=int, choices=range(0, 10), default=1,
+                        metavar="0-9", help="VTSB3のzlib圧縮レベル（既定: 1）")
+    parser.add_argument("--ffmpeg", help="FFmpeg実行ファイルのパス")
+    parser.add_argument("--ffprobe", help="FFprobe実行ファイルのパス")
+    parser.add_argument("--temp-dir", type=Path,
+                        help="一時VTSB3を置くフォルダー（既定: OSの一時フォルダー）")
+    parser.add_argument("--scale", type=_positive_int, default=2,
+                        help="Pen描画用の平均縮小率（既定: 2）")
+    parser.add_argument("--every", type=_positive_int, default=1,
+                        help="何フレームごとに1枚採用するか（既定: 1）")
+    parser.add_argument("--palette", choices=("bw", "three-tone", "ordered"),
+                        default="three-tone", help="Pen用パレット")
+    parser.add_argument("--threshold", type=int, default=128,
+                        help="bwパレットのしきい値（0〜255、既定: 128）")
+    parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭へ戻る")
+    parser.add_argument("--overwrite", action="store_true", help="既存の出力SB3を上書きする")
+    parser.add_argument("--max-size-mib", type=_positive_int,
+                        help="出力SB3全体のサイズ上限（MiB）")
+    parser.add_argument("--max-project-json-mib", type=_positive_int,
+                        help="project.jsonのサイズ上限（MiB。既定は5,000,000 bytes）")
+    parser.add_argument("--no-project-json-limit", action="store_true",
+                        help="project.jsonの上限を解除する（Scratchオフライン版向け）")
+    args = parser.parse_args(argv)
+
+    if not 0 <= args.threshold <= 255:
+        parser.error("--thresholdは0〜255で指定してください。")
+
+    max_size = args.max_size_mib * 1024 * 1024 if args.max_size_mib else None
+    project_limit = (
+        None if args.no_project_json_limit
+        else args.max_project_json_mib * 1024 * 1024
+        if args.max_project_json_mib is not None
+        else DEFAULT_PROJECT_JSON_LIMIT
+    )
+
+    last_conversion_report = -1
+    pen_started = False
+
+    def conversion_progress(decoded: int, total: int | None, elapsed: float) -> None:
+        nonlocal last_conversion_report
+        if decoded - last_conversion_report >= 30:
+            label = f"{decoded:,}/{total:,}" if total else f"{decoded:,}"
+            rate = decoded / max(elapsed, 0.001)
+            print(
+                f"\rMP4 -> VTSB3: {label} frames | {rate:.1f} frame/s",
+                end="", file=sys.stderr, flush=True,
+            )
+            last_conversion_report = decoded
+
+    def pen_progress(decoded: int, total: int, encoded_bytes: int) -> None:
+        nonlocal pen_started
+        if not pen_started:
+            print("\nPen SB3データ生成中:", end=" ", file=sys.stderr, flush=True)
+            pen_started = True
+        if decoded == total or decoded % 30 == 0:
+            print(
+                f"\rPen SB3データ生成中: {decoded:,}/{total:,} frames"
+                f" | RLE {encoded_bytes:,} bytes",
+                end="", file=sys.stderr, flush=True,
+            )
+
+    try:
+        print("MP4 -> 一時VTSB3 -> SB3 を一括生成します。", file=sys.stderr)
+        result = convert_video_to_pen_sb3(
+            args.input,
+            args.output,
+            width=args.width,
+            height=args.height,
+            fps=args.fps,
+            fit=args.fit,
+            keyframe_interval=args.keyframe_interval,
+            compression_level=args.compression_level,
+            palette=args.palette,
+            threshold=args.threshold,
+            scale=args.scale,
+            every=args.every,
+            loop=args.loop,
+            overwrite=args.overwrite,
+            max_size_bytes=max_size,
+            max_project_json_bytes=project_limit,
+            ffmpeg_path=args.ffmpeg,
+            ffprobe_path=args.ffprobe,
+            temp_dir=args.temp_dir,
+            conversion_progress_callback=conversion_progress,
+            pen_progress_callback=pen_progress,
+        )
+        pen = result.pen
+        print("\n生成完了")
+        print(f"SB3: {pen.output_path}")
+        print(f"SB3サイズ: {pen.output_bytes:,} bytes ({pen.output_bytes / 1048576:.2f} MiB)")
+        print(f"project.json: {pen.project_json_bytes:,} bytes")
+        print(f"一時VTSB3サイズ: {result.vtsb3_size_bytes:,} bytes（処理後に自動削除）")
+        print(f"フレーム数: {result.frame_count:,}")
+        print(f"再生時間: {result.duration_seconds:.3f} 秒")
+        print(f"Pen描画解像度: {pen.width} x {pen.height}")
+        print(f"再生FPS: {float(pen.fps):.3f}")
+        print(f"パレット: {pen.palette}")
+        print("拡張機能: Penのみ")
+        print("動画フレーム用コスチューム: 0")
+        print("再生: 緑の旗")
+        if args.no_project_json_limit:
+            print("注意: project.json上限は解除されています。Scratch Web版では読み込めない可能性があります。")
+        return 0
+    except KeyboardInterrupt:
+        print("\n中断しました。", file=sys.stderr)
+        return 130
+    except (ConversionError, PenSB3Error, OSError, ValueError) as exc:
+        print(f"\nエラー: {exc}", file=sys.stderr)
+        return 2
+
 def restore_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="video-to-sb3 restore",
@@ -239,6 +367,8 @@ def restore_main(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
+    if argv and argv[0] == "convert-pen":
+        return convert_pen_main(argv[1:])
     if argv and argv[0] == "restore":
         return restore_main(argv[1:])
     if argv and argv[0] == "build-scratch":

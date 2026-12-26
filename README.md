@@ -24,6 +24,24 @@ py -m video_to_sb3 restore output.vtsb3 -o restored.mkv
 
 変換既定値は480×360、30 FPSです。この既定値は変更していません。VTSB3 v1には音声トラックがないため、復元されるのは映像のみです。
 
+## MP4からPen SB3までを一括生成
+
+MP4から本家Scratch PenプレイヤーのSB3までを、1つのコマンドで生成できます。
+
+```powershell
+py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3
+```
+
+処理順は **MP4 → FFmpeg → 一時VTSB3 → Pen SB3** です。メモリ使用量を抑えるため、VTSB3はメモリにため込まず一時フォルダー上のファイルとして作成します。SB3の生成が終わると、一時VTSB3は自動削除されます（失敗・中断時も一時フォルダーを片付けます）。出力先には完成したSB3だけが残ります。
+
+一時ファイルを別ドライブに置きたい場合は `--temp-dir` を指定できます。
+
+```powershell
+py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --temp-dir E:\video-tmp
+```
+
+変換解像度・FPS・画面比率・キーフレーム間隔・圧縮レベルと、Pen側の `--scale`、`--every`、`--palette`、`--threshold`、`--loop`、サイズ上限オプションを指定できます。既定値は通常のVTSB3変換とPen SB3生成の既定値に合わせています。既存SB3を置き換える場合のみ `--overwrite` を指定してください。
+
 ## 本家Scratch Penプレイヤーを生成する
 
 まず動作確認用の小さなデモSB3を生成するには:
