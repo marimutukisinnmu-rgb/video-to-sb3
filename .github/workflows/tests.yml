@@ -44,6 +44,9 @@ jobs:
       - name: Check native Pen builder CLI
         run: python -m video_to_sb3 build-pen --help
 
+      - name: Check one-command MP4-to-Pen CLI
+        run: python -m video_to_sb3 convert-pen --help
+
       - name: Build native Pen demo SB3
         run: python tools/build_pen_demo.py
 

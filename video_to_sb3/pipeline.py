@@ -63,9 +63,11 @@ def convert_video_to_pen_sb3(
     if output.exists() and not overwrite:
         raise FileExistsError(f"出力ファイルがすでに存在します: {output}")
 
-    temporary_parent = (
-        str(Path(temp_dir).expanduser().resolve()) if temp_dir is not None else None
-    )
+    temporary_parent = None
+    if temp_dir is not None:
+        temporary_parent_path = Path(temp_dir).expanduser().resolve()
+        temporary_parent_path.mkdir(parents=True, exist_ok=True)
+        temporary_parent = str(temporary_parent_path)
     with tempfile.TemporaryDirectory(
         prefix="video-to-sb3-", dir=temporary_parent
     ) as temporary_directory:

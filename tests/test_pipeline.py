@@ -16,7 +16,6 @@ class VideoToPenPipelineTests(unittest.TestCase):
             source = root / "input.mp4"
             source.write_bytes(b"input")
             temp_root = root / "temp"
-            temp_root.mkdir()
             output = root / "output.sb3"
             observed: dict[str, Path] = {}
 
@@ -52,6 +51,7 @@ class VideoToPenPipelineTests(unittest.TestCase):
             self.assertTrue(output.is_file())
             self.assertEqual(output.read_bytes(), b"SB3")
             self.assertFalse(observed["intermediate"].exists())
+            self.assertTrue(temp_root.is_dir())
             self.assertEqual(list(temp_root.iterdir()), [])
 
     def test_refuses_to_overwrite_existing_output_before_conversion(self):
