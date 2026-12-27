@@ -2956,7 +2956,7 @@ def build_pen_sb3(
         or not isinstance(scale, int) or isinstance(scale, bool) or scale < 1
     ):
         raise PenSB3Error("everyとscaleは1以上の整数で指定してください。")
-    if palette not in {"bw", "three-tone", "ordered"}:
+    if palette not in {"color16", "bw", "three-tone", "ordered"}:
         raise PenSB3Error(f"未対応のPenパレットです: {palette}")
     if not 0 <= threshold <= 255:
         raise PenSB3Error("thresholdは0〜255で指定してください。")

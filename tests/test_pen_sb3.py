@@ -125,6 +125,11 @@ class PenFrameEncodingTests(unittest.TestCase):
 
 
 class Color16EncodingTests(unittest.TestCase):
+    def make_vtsb3(self, path: Path, frames: list[bytes], fps: int = 30):
+        with VTSB3Writer(path, 480, 360, fps=fps, keyframe_interval=2) as writer:
+            for frame in frames:
+                writer.write_frame(frame)
+
     def test_color16_uses_temporal_skip_for_sparse_changes(self):
         palette = [
             (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255),
