@@ -1180,6 +1180,7 @@ def _build_compact_play_frame_procedure(
     token_code_set = set_var(
         row_repeat_until, "token code", _reporter_input(token_index)
     )
+    graph.substack(row_repeat_until, "SUBSTACK", token_code_set)
     token_division = graph.reporter(
         "operator_divide", token_code_set,
         inputs={"NUM1": _reporter_input(variable(token_code_set, "token code")),
