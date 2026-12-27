@@ -1951,9 +1951,17 @@ def _validate_block_graph(blocks: dict[str, dict[str, Any]]) -> None:
             if parents:
                 raise PenSB3Error(f"トップレベルブロックが他のブロックに接続されています: {block_id}")
         elif len(parents) != 1:
+            parent_id = blocks[block_id].get("parent")
+            parent_block = blocks.get(parent_id, {})
+            parent_inputs = {
+                name: value[1] if isinstance(value, list) and len(value) > 1 else value
+                for name, value in parent_block.get("inputs", {}).items()
+            }
             raise PenSB3Error(
                 f"ブロックの接続数が1ではありません: {block_id} "
-                f"({blocks[block_id].get('opcode')}), count={len(parents)}"
+                f"({blocks[block_id].get('opcode')}), count={len(parents)}, "
+                f"parent={parent_id} ({parent_block.get('opcode')}), "
+                f"parent_next={parent_block.get('next')}, parent_inputs={parent_inputs}"
             )
 
     # Ensure there are no accidental cycles in next/input links.
