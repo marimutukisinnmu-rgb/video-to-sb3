@@ -192,6 +192,9 @@ class VideoToPenPipelineTests(unittest.TestCase):
             self.assertTrue(result.reused_vtsb3)
             self.assertEqual(calls["convert"], 1)
             self.assertTrue((work / "intermediate.vtsb3").is_file())
+            import json
+            state = json.loads((work / "session.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "completed")
 
 
 if __name__ == "__main__":

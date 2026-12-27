@@ -82,7 +82,7 @@ def _cached_vtsb3_is_usable(
     state = _read_state(state_path)
     if not state:
         return False
-    if state.get("status") not in {"vtsb3_ready", "completed"}:
+    if state.get("status") not in {"vtsb3_ready", "building_pen", "completed"}:
         return False
     if state.get("source") != source_fingerprint:
         return False
@@ -241,6 +241,24 @@ def convert_video_to_pen_sb3(
     vtsb3_size = vtsb3_path.stat().st_size
     if status_callback is not None:
         status_callback(f"Pen SB3を生成します（scale={scale}, every={every}）。")
+
+    _atomic_write_json(state_path, {
+        "schema": 1,
+        "status": "building_pen",
+        "input": str(source),
+        "output": str(output),
+        "source": source_fingerprint,
+        "conversion": conversion_settings,
+        "vtsb3": str(vtsb3_path),
+        "frame_count": frame_count,
+        "last_pen_settings": {
+            "palette": palette,
+            "threshold": threshold,
+            "scale": scale,
+            "every": every,
+            "loop": loop,
+        },
+    })
 
     pen_result = build_pen_sb3(
         vtsb3_path,
