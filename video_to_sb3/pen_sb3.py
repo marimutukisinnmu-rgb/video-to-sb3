@@ -135,6 +135,48 @@ def _quantize_rgb(
     return result, out_width, out_height
 
 
+def _encode_palette_rows(
+    rows: Any,
+    out_width: int,
+    *,
+    previous_rows: Any = None,
+) -> str:
+    """Encode palette rows as RLE; token 3 marks pixels copied from the prior frame."""
+    encoded_rows: list[str] = []
+    np = _numpy()
+    for y, row in enumerate(rows):
+        previous_row = None if previous_rows is None else previous_rows[y]
+        if np is not None and isinstance(row, np.ndarray):
+            if previous_row is None:
+                tokens = row
+            else:
+                tokens = np.where(row == np.asarray(previous_row, dtype=np.uint8), 3, row).astype(np.uint8)
+            boundaries = np.flatnonzero(tokens[1:] != tokens[:-1]) + 1
+            starts = np.concatenate((np.array([0]), boundaries))
+            ends = np.concatenate((boundaries, np.array([out_width])))
+            parts = [
+                f"{int(tokens[int(start)])}{int(end - start):03d}"
+                for start, end in zip(starts, ends)
+            ]
+        else:
+            parts = []
+            start = 0
+            current = (
+                3 if previous_row is not None and int(row[0]) == int(previous_row[0])
+                else int(row[0])
+            )
+            for x in range(1, out_width):
+                value = int(row[x])
+                token = 3 if previous_row is not None and value == int(previous_row[x]) else value
+                if token != current:
+                    parts.append(f"{current}{x - start:03d}")
+                    current = token
+                    start = x
+            parts.append(f"{current}{out_width - start:03d}")
+        encoded_rows.append("".join(parts) + "///")
+    return " ".join(encoded_rows)
+
+
 def encode_pen_frame(
     rgb: bytes,
     width: int,
@@ -144,45 +186,52 @@ def encode_pen_frame(
     threshold: int = 128,
     scale: int = 1,
 ) -> str:
-    """Encode one frame as row-wise color + 3-digit horizontal-run records.
+    """Encode one complete frame as row-wise color + 3-digit horizontal-run records."""
+    rows, out_width, _out_height = _quantize_rgb(
+        rgb, width, height, palette=palette, threshold=threshold, scale=scale
+    )
+    if out_width > 999:
+        raise PenSB3Error("RLE形式は幅999ピクセルまでです。")
+    return _encode_palette_rows(rows, out_width)
 
-    Each run is four characters: palette index (0/1/2) plus a zero-padded width.
-    Rows end in `///`; a single space follows between rows so the Scratch player
-    can skip one four-character separator slot, exactly like the reference project.
+
+def encode_pen_frame_record(
+    rgb: bytes,
+    width: int,
+    height: int,
+    *,
+    palette: str = "three-tone",
+    threshold: int = 128,
+    scale: int = 1,
+    previous_rows: Any = None,
+    force_keyframe: bool = False,
+) -> tuple[str, Any]:
+    """Encode a full or temporal-delta Pen frame, choosing the smaller RLE record.
+
+    Every item starts with a four-character F000/D000 header. Delta rows use
+    palette token 3 for spans copied unchanged from the previously selected frame.
     """
     rows, out_width, out_height = _quantize_rgb(
         rgb, width, height, palette=palette, threshold=threshold, scale=scale
     )
     if out_width > 999:
-        raise PenSB3Error("RLE形式は1行999ピクセルまでです。")
-    encoded_rows: list[str] = []
-    np = _numpy()
-    for row in rows:
-        if np is not None and isinstance(row, np.ndarray):
-            boundaries = np.flatnonzero(row[1:] != row[:-1]) + 1
-            starts = np.concatenate((np.array([0]), boundaries))
-            ends = np.concatenate((boundaries, np.array([out_width])))
-            parts = [
-                f"{int(row[int(start)])}{int(end - start):03d}"
-                for start, end in zip(starts, ends)
-            ]
-        else:
-            parts = []
-            start = 0
-            current = int(row[0])
-            for x in range(1, out_width):
-                value = int(row[x])
-                if value != current:
-                    parts.append(f"{current}{x - start:03d}")
-                    current = value
-                    start = x
-            parts.append(f"{current}{out_width - start:03d}")
-        encoded_rows.append("".join(parts) + "///")
-    return " ".join(encoded_rows)
+        raise PenSB3Error("RLE形式は幅999ピクセルまでです。")
+    if previous_rows is not None:
+        if len(previous_rows) != out_height:
+            raise PenSB3Error("差分元フレームの高さが一致しません。")
+        if any(len(previous_rows[y]) != out_width for y in range(out_height)):
+            raise PenSB3Error("差分元フレームの幅が一致しません。")
+
+    full_body = _encode_palette_rows(rows, out_width)
+    if previous_rows is not None and not force_keyframe:
+        delta_body = _encode_palette_rows(rows, out_width, previous_rows=previous_rows)
+        if len(delta_body) < len(full_body):
+            return "D000" + delta_body, rows
+    return "F000" + full_body, rows
 
 
 def decode_pen_frame(code: str, width: int, height: int) -> list[list[int]]:
-    """Decode the reference 4-character row RLE into palette indices for tests."""
+    """Decode a complete legacy row-wise Pen RLE frame."""
     rows = [part.strip() for part in code.split("///") if part.strip()]
     if len(rows) != height:
         raise PenSB3Error(f"RLEの行数が一致しません: {len(rows)} != {height}")
@@ -207,6 +256,49 @@ def decode_pen_frame(code: str, width: int, height: int) -> list[list[int]]:
         decoded.append(pixels)
     return decoded
 
+
+def decode_pen_frame_record(
+    code: str,
+    width: int,
+    height: int,
+    previous_rows: list[list[int]] | None = None,
+) -> tuple[list[list[int]], bool]:
+    """Decode F000/D000 records; untagged records remain readable as legacy keyframes."""
+    if not code.startswith(("F000", "D000")):
+        return decode_pen_frame(code, width, height), True
+
+    if code.startswith("F000"):
+        return decode_pen_frame(code[4:], width, height), True
+    if previous_rows is None or len(previous_rows) != height:
+        raise PenSB3Error("差分フレームを復元するには直前フレームが必要です。")
+    if any(len(row) != width for row in previous_rows):
+        raise PenSB3Error("差分元フレームの幅が一致しません。")
+
+    encoded_rows = [part.strip() for part in code[4:].split("///") if part.strip()]
+    if len(encoded_rows) != height:
+        raise PenSB3Error(f"差分RLEの行数が一致しません: {len(encoded_rows)} != {height}")
+    decoded: list[list[int]] = []
+    for y, row in enumerate(encoded_rows):
+        if len(row) % 4:
+            raise PenSB3Error(f"差分RLE行{y}の文字数が4の倍数ではありません。")
+        pixels: list[int] = []
+        for pos in range(0, len(row), 4):
+            token = row[pos]
+            run_text = row[pos + 1:pos + 4]
+            if token not in "0123" or not run_text.isdigit():
+                raise PenSB3Error(f"差分RLE行{y}に不正なレコードがあります。")
+            run = int(run_text)
+            if run < 1 or len(pixels) + run > width:
+                raise PenSB3Error(f"差分RLE行{y}のラン長が不正です。")
+            if token == "3":
+                start = len(pixels)
+                pixels.extend(previous_rows[y][start:start + run])
+            else:
+                pixels.extend([int(token)] * run)
+        if len(pixels) != width:
+            raise PenSB3Error(f"差分RLE行{y}の幅が一致しません: {len(pixels)} != {width}")
+        decoded.append(pixels)
+    return decoded, False
 
 def _uid() -> str:
     return uuid.uuid4().hex[:20]
@@ -423,16 +515,32 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
     graph.data[definition]["y"] = top_y
     width_arg, height_arg, pixel_arg, code_arg = arg_ids
 
-    clear = graph.add("pen_clear", parent=definition)
+    clear_if = graph.add(
+        "control_if", parent=definition, inputs={"CONDITION": [2, "pending"]}
+    )
+    mode_code = _arg(graph, clear_if, "code")
+    mode_char = graph.reporter(
+        "operator_letter_of", clear_if,
+        inputs={"STRING": _reporter_input(mode_code, 10, ""),
+                "LETTER": _num(1)},
+    )
+    is_keyframe = graph.reporter(
+        "operator_equals", clear_if,
+        inputs={"OPERAND1": _reporter_input(mode_char, 10, "F"),
+                "OPERAND2": _num("F", 10)},
+    )
+    graph.data[clear_if]["inputs"]["CONDITION"] = [2, is_keyframe]
+    clear = graph.add("pen_clear", parent=clear_if)
+    graph.substack(clear_if, "SUBSTACK", clear)
     pen_size = graph.add(
-        "pen_setPenSizeTo", parent=clear,
+        "pen_setPenSizeTo", parent=clear_if,
         inputs={"SIZE": _reporter_input(_arg(graph, clear, "pixel"), 4, "1")},
     )
 
     progress_set = graph.add(
         "data_setvariableto", parent=pen_size,
         fields={"VARIABLE": ["encode progress", variable_ids["encode progress"]]},
-        inputs={"VALUE": _num(0)},
+        inputs={"VALUE": _num(1)},
     )
     row_set = graph.add(
         "data_setvariableto", parent=progress_set,
@@ -503,46 +611,78 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
     )
     graph.data[row_repeat_until]["inputs"]["CONDITION"] = [2, is_separator]
 
+    # Token 3 marks a span identical to the previous displayed frame.
+    token_progress = _variable(
+        graph, row_repeat_until, "encode progress", variable_ids["encode progress"]
+    )
+    token_base = _binary_reporter(
+        graph, row_repeat_until, "operator_multiply", token_progress, _num(4)
+    )
+    token_index = graph.reporter(
+        "operator_add", row_repeat_until,
+        inputs={"NUM1": _reporter_input(token_base), "NUM2": _num(1)},
+    )
+    token_char = _letter_of(graph, row_repeat_until, token_index)
+    skip_check = graph.add(
+        "control_if_else", parent=row_repeat_until,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_skip = graph.reporter(
+        "operator_equals", skip_check,
+        inputs={"OPERAND1": _reporter_input(token_char, 10, "0"),
+                "OPERAND2": _num("3", 10)},
+    )
+    graph.data[skip_check]["inputs"]["CONDITION"] = [2, is_skip]
+
+    def run_length_expression(owner: str) -> str:
+        def run_digit_index(offset: int) -> str:
+            progress_for_digit = _variable(
+                graph, owner, "encode progress", variable_ids["encode progress"]
+            )
+            run_base_for_digit = _binary_reporter(
+                graph, owner, "operator_multiply", progress_for_digit, _num(4)
+            )
+            return graph.reporter(
+                "operator_add", owner,
+                inputs={"NUM1": _reporter_input(run_base_for_digit), "NUM2": _num(offset)},
+            )
+
+        digit2 = _letter_of(graph, owner, run_digit_index(2))
+        digit3 = _letter_of(graph, owner, run_digit_index(3))
+        digit4 = _letter_of(graph, owner, run_digit_index(4))
+        join_23 = graph.reporter(
+            "operator_join", owner,
+            inputs={"STRING1": _reporter_input(digit2, 10, "0"),
+                    "STRING2": _reporter_input(digit3, 10, "0")},
+        )
+        return graph.reporter(
+            "operator_join", owner,
+            inputs={"STRING1": _reporter_input(join_23, 10, "00"),
+                    "STRING2": _reporter_input(digit4, 10, "0")},
+        )
+
+    skip_up = graph.add("pen_penUp", parent=skip_check)
+    skip_move = graph.add("motion_changexby", parent=skip_up)
+    skip_run = run_length_expression(skip_move)
+    skip_pixel = _arg(graph, skip_move, "pixel")
+    skip_distance = graph.reporter(
+        "operator_multiply", skip_move,
+        inputs={"NUM1": _reporter_input(skip_run, 10, "001"),
+                "NUM2": _reporter_input(skip_pixel, 4, "1")},
+    )
+    graph.data[skip_move]["inputs"]["DX"] = _reporter_input(skip_distance)
+
     color_choice = _build_color_choice(
-        graph, row_repeat_until,
+        graph, skip_check,
         progress_var=("encode progress", variable_ids["encode progress"]),
         row_var=("row index", variable_ids["row index"]),
     )
-    pen_down = graph.add("pen_penDown", parent=row_repeat_until)
-
-    # Read the three-digit span length from positions progress*4 + 2..4.
-    def run_digit_index(offset: int) -> str:
-        progress_for_digit = _variable(
-            graph, pen_down, "encode progress", variable_ids["encode progress"]
-        )
-        run_base_for_digit = _binary_reporter(
-            graph, pen_down, "operator_multiply", progress_for_digit, _num(4)
-        )
-        return graph.reporter(
-            "operator_add", pen_down,
-            inputs={"NUM1": _reporter_input(run_base_for_digit), "NUM2": _num(offset)},
-        )
-
-    index2 = run_digit_index(2)
-    index3 = run_digit_index(3)
-    index4 = run_digit_index(4)
-    digit2 = _letter_of(graph, pen_down, index2)
-    digit3 = _letter_of(graph, pen_down, index3)
-    digit4 = _letter_of(graph, pen_down, index4)
-    join_23 = graph.reporter(
-        "operator_join", pen_down,
-        inputs={"STRING1": _reporter_input(digit2, 10, "0"),
-                "STRING2": _reporter_input(digit3, 10, "0")},
-    )
-    join_234 = graph.reporter(
-        "operator_join", pen_down,
-        inputs={"STRING1": _reporter_input(join_23, 10, "00"),
-                "STRING2": _reporter_input(digit4, 10, "0")},
-    )
+    pen_down = graph.add("pen_penDown", parent=color_choice)
+    draw_run = run_length_expression(pen_down)
     cell_for_run = _arg(graph, pen_down, "pixel")
     run_minus_one = graph.reporter(
         "operator_subtract", pen_down,
-        inputs={"NUM1": _reporter_input(join_234, 10, "001"), "NUM2": _num(1)},
+        inputs={"NUM1": _reporter_input(draw_run, 10, "001"), "NUM2": _num(1)},
     )
     scaled_run = graph.reporter(
         "operator_multiply", pen_down,
@@ -559,16 +699,20 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
         inputs={"DX": _reporter_input(_arg(graph, pen_up, "pixel"))},
     )
     progress_add = graph.add(
-        "data_changevariableby", parent=advance_x,
+        "data_changevariableby", parent=skip_check,
         fields={"VARIABLE": ["encode progress", variable_ids["encode progress"]]},
         inputs={"VALUE": _num(1)},
     )
-    graph.substack(row_repeat_until, "SUBSTACK", color_choice)
+
+    graph.substack(row_repeat_until, "SUBSTACK", skip_check)
+    graph.substack(skip_check, "SUBSTACK", skip_up)
+    graph.substack(skip_check, "SUBSTACK2", color_choice)
+    graph.chain(skip_up, [skip_move])
     graph.chain(color_choice, [pen_down])
     graph.chain(pen_down, [move])
     graph.chain(move, [pen_up])
     graph.chain(pen_up, [advance_x])
-    graph.chain(advance_x, [progress_add])
+    graph.chain(skip_check, [progress_add])
     graph.substack(row_loop, "SUBSTACK", row_repeat_until)
 
     # The separator itself occupies one four-character slot (/// + space).
@@ -621,8 +765,8 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
     graph.chain(goto, [row_loop])
     graph.chain(progress_set, [row_set, goto])
     graph.chain(pen_size, [progress_set])
-    graph.chain(clear, [pen_size])
-    graph.chain(definition, [clear])
+    graph.chain(clear_if, [pen_size])
+    graph.chain(definition, [clear_if])
 
     return definition, arg_ids
 
@@ -1042,14 +1186,18 @@ def build_pen_sb3(
             video_data: list[str] = []
             encoded_bytes = 0
             last_report = -1
+            previous_palette_rows = None
             for frame_index, rgb in enumerate(reader.frames()):
                 if frame_index % every:
                     continue
-                code = encode_pen_frame(
+                code, current_palette_rows = encode_pen_frame_record(
                     rgb, header.width, header.height,
                     palette=palette, threshold=threshold, scale=scale,
+                    previous_rows=previous_palette_rows,
+                    force_keyframe=(len(video_data) % header.keyframe_interval == 0),
                 )
                 video_data.append(code)
+                previous_palette_rows = current_palette_rows
                 encoded_bytes += len(code.encode("ascii"))
                 if max_project_json_bytes is not None:
                     # JSON adds quotes and commas to each item. Keep a small reserve

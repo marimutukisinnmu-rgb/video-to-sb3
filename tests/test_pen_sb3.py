@@ -14,7 +14,9 @@ from video_to_sb3.pen_sb3 import (
     _validate_project,
     build_pen_sb3,
     decode_pen_frame,
+    decode_pen_frame_record,
     encode_pen_frame,
+    encode_pen_frame_record,
     _quantize_rgb,
 )
 
@@ -68,6 +70,44 @@ class PenFrameEncodingTests(unittest.TestCase):
         self.assertEqual((fallback_w, fallback_h), (2, 1))
         self.assertEqual(fast_rows, [[1, 1]])
         self.assertEqual(fallback, [[1, 1]])
+
+    def test_temporal_delta_rle_round_trip_and_size_reduction(self):
+        width, height = 40, 2
+        previous = bytearray()
+        for _y in range(height):
+            for x in range(width):
+                value = 0 if x % 2 == 0 else 255
+                previous.extend((value, value, value))
+        current = bytearray(previous)
+        offset = 20 * 3
+        current[offset:offset + 3] = b"\x80\x80\x80"
+
+        first, previous_rows = encode_pen_frame_record(
+            bytes(previous), width, height, scale=1
+        )
+        self.assertTrue(first.startswith("F000"))
+        second, current_rows = encode_pen_frame_record(
+            bytes(current), width, height, scale=1, previous_rows=previous_rows
+        )
+        self.assertTrue(second.startswith("D000"))
+        previous_list = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
+        restored, is_keyframe = decode_pen_frame_record(
+            second, width, height, previous_rows=previous_list
+        )
+        expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+        self.assertFalse(is_keyframe)
+        self.assertEqual(restored, expected)
+        self.assertLess(len(second), len("F000" + encode_pen_frame(
+            bytes(current), width, height, scale=1
+        )))
+
+    def test_temporal_encoder_forces_periodic_full_keyframes(self):
+        frame = bytes([0, 0, 0] * 8)
+        _first, previous_rows = encode_pen_frame_record(frame, 4, 2)
+        forced, _rows = encode_pen_frame_record(
+            frame, 4, 2, previous_rows=previous_rows, force_keyframe=True
+        )
+        self.assertTrue(forced.startswith("F000"))
 
     def test_invalid_scale_and_rle_width(self):
         with self.assertRaises(PenSB3Error):
@@ -185,7 +225,7 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertEqual(list(root.glob("*.partial")), [])
 
     def test_generated_project_passes_structural_validation(self):
-        data = ["000240/// " * 179 + "000240///"]
+        data = ["F000" + "000240/// " * 179 + "000240///"]
         project, _assets = _make_project(
             data, width=240, height=180, pixel_size=2,
             fps=30, loop=False,
