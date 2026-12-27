@@ -67,6 +67,43 @@ class VideoToPenPipelineTests(unittest.TestCase):
             self.assertEqual((work / "output.txt").read_text(encoding="utf-8").strip(), str(output))
             self.assertEqual(list(work.glob("*.building")), [])
 
+    def test_completed_session_can_reuse_vtsb3_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "input.mp4"
+            source.write_bytes(b"input")
+            work = root / "work"
+            output = root / "output.sb3"
+            convert_calls = {"count": 0}
+
+            def fake_convert(_source, intermediate, **kwargs):
+                convert_calls["count"] += 1
+                with VTSB3Writer(
+                    intermediate, kwargs["width"], kwargs["height"],
+                    fps=kwargs["fps"], keyframe_interval=kwargs["keyframe_interval"],
+                ) as writer:
+                    writer.write_frame(bytes([1, 2, 3]) * kwargs["width"] * kwargs["height"])
+                return SimpleNamespace(frame_count=1, duration_seconds=1 / 30, compression={})
+
+            def fake_build(_intermediate, destination, **_kwargs):
+                Path(destination).write_bytes(b"SB3")
+                return SimpleNamespace(output_path=Path(destination), output_bytes=3)
+
+            with (
+                patch("video_to_sb3.pipeline.convert_video", side_effect=fake_convert),
+                patch("video_to_sb3.pipeline.build_pen_sb3", side_effect=fake_build),
+            ):
+                convert_video_to_pen_sb3(
+                    source, output, work_dir=work, width=4, height=4
+                )
+                result = convert_video_to_pen_sb3(
+                    source, output, work_dir=work, width=4, height=4,
+                    overwrite=True, scale=4,
+                )
+
+            self.assertTrue(result.reused_vtsb3)
+            self.assertEqual(convert_calls["count"], 1)
+
     def test_source_change_invalidates_cached_vtsb3(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

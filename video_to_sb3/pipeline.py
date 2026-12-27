@@ -82,7 +82,7 @@ def _cached_vtsb3_is_usable(
     state = _read_state(state_path)
     if not state:
         return False
-    if state.get("status") != "vtsb3_ready":
+    if state.get("status") not in {"vtsb3_ready", "completed"}:
         return False
     if state.get("source") != source_fingerprint:
         return False

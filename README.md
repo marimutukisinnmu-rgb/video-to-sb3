@@ -24,7 +24,7 @@ py -m video_to_sb3 restore output.vtsb3 -o restored.mkv
 
 変換既定値は480×360、30 FPSです。この既定値は変更していません。VTSB3 v1には音声トラックがないため、復元されるのは映像のみです。
 
-## MP4からPen SB3までを一括生成・途中再開
+## MP4からPen SB3までを一括生成
 
 MP4から本家Scratch PenプレイヤーのSB3までを、1つのコマンドで生成できます。
 
@@ -32,28 +32,15 @@ MP4から本家Scratch PenプレイヤーのSB3までを、1つのコマンド�
 py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3
 ```
 
-既定では `output_pen.sb3.work/` に作業データを保存します。
+処理順は **MP4 → FFmpeg → 一時VTSB3 → Pen SB3** です。メモリ使用量を抑えるため、VTSB3はメモリにため込まず一時フォルダー上のファイルとして作成します。SB3の生成が終わると、一時VTSB3は自動削除されます（失敗・中断時も一時フォルダーを片付けます）。出力先には完成したSB3だけが残ります。
 
-- `input.txt`: 前回の入力動画の絶対パス
-- `output.txt`: 前回の出力SB3の絶対パス
-- `intermediate.vtsb3`: 再利用するVTSB3
-- `session.json`: 入力ファイル情報・VTSB3生成条件・処理状態
-
-生成したVTSB3は成功後も削除しません。同じコマンドを再実行すると、入力MP4（パス・サイズ・更新日時）とVTSB3生成条件が一致する場合は保存済みVTSB3を再利用し、Pen SB3生成から再開します。**`--scale`、`--every`、`--palette`、`--threshold`、`--loop` の変更ではMP4の再変換は発生しません。** そのため、今回のようにproject.json上限を超えた場合は、`--scale 3` を付けて同じコマンドを再実行するだけでOKです。
+一時ファイルを別ドライブに置きたい場合は `--temp-dir` を指定できます。
 
 ```powershell
-py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --scale 3
+py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --temp-dir E:\video-tmp
 ```
 
-保存済みVTSB3を明示的に作り直す場合は `--rebuild-vtsb3` を指定します。入力MP4が変更された場合や、幅・高さ・FPS・fit・キーフレーム間隔・圧縮レベルを変更した場合もキャッシュは自動的に無効になります。
-
-作業フォルダーを別ドライブに置く場合は `--work-dir` を指定できます（旧名 `--temp-dir` も互換用に受け付けます）。
-
-```powershell
-py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --work-dir E:\video-to-sb3-work
-```
-
-この再開機能は、VTSB3の生成が完了した後のPen生成失敗・中断から再開するものです。MP4からVTSB3を作成している最中にプロセスが強制終了した場合、その変換段階は最初からやり直します。変換解像度・FPS・画面比率・キーフレーム間隔・圧縮レベルと、Pen側の設定およびサイズ上限を指定できます。
+変換解像度・FPS・画面比率・キーフレーム間隔・圧縮レベルと、Pen側の `--scale`、`--every`、`--palette`、`--threshold`、`--loop`、サイズ上限オプションを指定できます。既定値は通常のVTSB3変換とPen SB3生成の既定値に合わせています。既存SB3を置き換える場合のみ `--overwrite` を指定してください。
 
 ## 本家Scratch Penプレイヤーを生成する
 
