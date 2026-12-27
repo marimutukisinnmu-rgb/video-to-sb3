@@ -178,6 +178,51 @@ class Color16EncodingTests(unittest.TestCase):
         self.assertTrue(keyframe)
         self.assertEqual(decoded, expected)
 
+    def test_color16_short_run_lengths_round_trip(self):
+        palette = [(index * 16 + 8, 8, 8) for index in range(16)]
+        lookup = _build_color16_lookup(palette)
+        run_lengths = [1, 2, 3, 4, 5, 6, 7, 8]
+        rgb = b"".join(
+            bytes(palette[index]) * run_length
+            for index, run_length in enumerate(run_lengths)
+        )
+        width = sum(run_lengths)
+        code, rows = encode_pen_frame_record(
+            rgb, width, 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(code.startswith("C016"))
+        self.assertEqual(len(code[4:]), 20)
+        decoded, is_keyframe = decode_pen_frame_record(code, width, 1)
+        expected = rows.tolist() if hasattr(rows, "tolist") else rows
+        self.assertTrue(is_keyframe)
+        self.assertEqual(decoded, expected)
+
+    def test_color16_delta_short_skip_run_round_trip(self):
+        palette = [(index * 16 + 8, 8, 8) for index in range(16)]
+        lookup = _build_color16_lookup(palette)
+        width = 32
+        original = b"".join(bytes(palette[index % 16]) for index in range(width))
+        _first, previous_rows = encode_pen_frame_record(
+            original, width, 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        changed = bytearray(original)
+        changed[2 * 3:3 * 3] = bytes(palette[7])
+        second, current_rows = encode_pen_frame_record(
+            bytes(changed), width, 1, palette="color16", scale=1,
+            previous_rows=previous_rows,
+            color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(second.startswith("E016"))
+        previous = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
+        decoded, is_keyframe = decode_pen_frame_record(
+            second, width, 1, previous_rows=previous
+        )
+        expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+        self.assertFalse(is_keyframe)
+        self.assertEqual(decoded, expected)
+
     def test_color16_keyframe_and_temporal_delta_round_trip(self):
         palette = [
             (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255),

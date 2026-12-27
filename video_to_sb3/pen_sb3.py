@@ -33,8 +33,9 @@ DEFAULT_PROJECT_JSON_LIMIT = 5_000_000
 # list-item comparison. Quotes, backslashes, and whitespace are excluded.
 BW_COMPACT_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&'()*+,-./:;<=>?@[]^_{|~"
 COLOR16_COUNT = 16
-COLOR16_ESCAPE = 63
+COLOR16_ESCAPE = 34
 COLOR16_SKIP = 16
+COLOR16_RUNTIME_SKIP = -1
 
 
 class PenSB3Error(ValueError):
@@ -278,7 +279,7 @@ def _build_adaptive_color16_palette(
         boxes.insert(box_index, ordered[split_at:])
         boxes.insert(box_index, ordered[:split_at])
 
-    palette: list[tuple[int, int, int]] = []
+    palette_with_population: list[tuple[tuple[int, int, int], int]] = []
     for box in boxes:
         population = sum(count for _color, count in box)
         average = tuple(
@@ -286,7 +287,11 @@ def _build_adaptive_color16_palette(
             // population
             for channel in range(3)
         )
-        palette.append(average)
+        palette_with_population.append((average, population))
+
+    # Low palette ids become low alphabet positions in Scratch's token lookup.
+    palette_with_population.sort(key=lambda item: (-item[1], item[0]))
+    palette = [color for color, _population in palette_with_population]
     while len(palette) < COLOR16_COUNT:
         palette.append(palette[-1])
     return palette[:COLOR16_COUNT]
@@ -403,11 +408,12 @@ def _encode_color16_rows(
                     break
                 end += 1
             run_length = end - x
+            encoded_token = 0 if token == COLOR16_SKIP else token + 1
             if run_length <= 2:
-                encoded.extend(symbols[token * 2 + offset] for offset in range(run_length))
+                encoded.append(symbols[encoded_token * 2 + run_length - 1])
             else:
                 encoded.append(symbols[COLOR16_ESCAPE])
-                encoded.append(symbols[token])
+                encoded.append(symbols[encoded_token])
                 if run_length <= 65:
                     encoded.append(symbols[run_length - 3])
                 else:
@@ -458,16 +464,20 @@ def _decode_color16_frame_record(
         while len(pixels) < width:
             symbol = read_symbol()
             if symbol == COLOR16_ESCAPE:
-                token = read_symbol()
-                if token > COLOR16_SKIP:
+                token_code = read_symbol()
+                if token_code > COLOR16_SKIP:
                     raise PenSB3Error("カラー16色レコードのトークンが不正です。")
+                token = COLOR16_SKIP if token_code == 0 else token_code - 1
                 length_code = read_symbol()
                 if length_code < 63:
                     run_length = 3 + length_code
                 else:
                     run_length = 66 + read_symbol() * 64 + read_symbol()
             else:
-                token = symbol // 2
+                token_code = symbol // 2
+                if token_code > COLOR16_SKIP:
+                    raise PenSB3Error("カラー16色レコードの直接トークンが不正です。")
+                token = COLOR16_SKIP if token_code == 0 else token_code - 1
                 run_length = symbol % 2 + 1
             if len(pixels) + run_length > width:
                 raise PenSB3Error(f"カラー16色レコードの行{y}でラン長が幅を超えています。")
@@ -1934,7 +1944,8 @@ def _build_color16_play_frame_procedure(
     escape_token_index = add_expr(
         escape_if, variable(escape_if, "encode progress"), 1
     )
-    escape_token = alphabet_index(escape_if, escape_token_index)
+    escape_token_code = alphabet_index(escape_if, escape_token_index)
+    escape_token = subtract_expr(escape_if, escape_token_code, 1)
     escape_color_set = set_var(
         escape_if, "token color", _reporter_input(escape_token)
     )
@@ -2003,11 +2014,12 @@ def _build_color16_play_frame_procedure(
         inputs={"NUM1": _reporter_input(variable(escape_if, "token code")),
                 "NUM2": _num(2)},
     )
-    direct_color = graph.reporter(
+    direct_color_quotient = graph.reporter(
         "operator_mathop", escape_if,
         fields={"OPERATOR": ["floor", None]},
         inputs={"NUM": _reporter_input(direct_color_division)},
     )
+    direct_color = subtract_expr(escape_if, direct_color_quotient, 1)
     direct_color_set = set_var(
         escape_if, "token color", _reporter_input(direct_color)
     )
@@ -2036,7 +2048,7 @@ def _build_color16_play_frame_procedure(
         inputs={"CONDITION": [2, "pending"]},
     )
     is_skip = equals_expr(
-        draw_if, variable(draw_if, "token color"), COLOR16_SKIP
+        draw_if, variable(draw_if, "token color"), COLOR16_RUNTIME_SKIP
     )
     graph.data[draw_if]["inputs"]["CONDITION"] = [2, is_skip]
 
