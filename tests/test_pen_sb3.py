@@ -10,6 +10,7 @@ from pathlib import Path
 from video_to_sb3.container import VTSB3Writer
 from video_to_sb3.pen_sb3 import (
     PenSB3Error,
+    BW_COMPACT_ALPHABET,
     _make_project,
     _validate_project,
     build_pen_sb3,
@@ -116,6 +117,43 @@ class PenFrameEncodingTests(unittest.TestCase):
             encode_pen_frame(b"\x00" * (1000 * 3), 1000, 1, scale=1)
 
 
+
+class BWCompactEncodingTests(unittest.TestCase):
+    @staticmethod
+    def make_bw_rgb(rows: list[list[int]]) -> bytes:
+        return bytes(
+            channel
+            for row in rows
+            for value in row
+            for channel in ((255, 255, 255) if value else (0, 0, 0))
+        )
+
+    def test_bw_compact_round_trip_with_short_and_extended_runs(self):
+        rows = [
+            [0] * 30 + [1] * 40 + [0] * 50 + [1] * 60 + [0] * 60,
+            [1] * 80 + [0] * 90 + [1] * 70,
+        ]
+        width = len(rows[0])
+        rgb = self.make_bw_rgb(rows)
+        code, _palette_rows = encode_pen_frame_record(
+            rgb, width, len(rows), palette="bw", scale=1
+        )
+        self.assertTrue(code.startswith("B001"))
+        self.assertEqual(len(BW_COMPACT_ALPHABET), 64)
+        self.assertEqual(len(set(BW_COMPACT_ALPHABET)), 64)
+        decoded, is_keyframe = decode_pen_frame_record(code, width, len(rows))
+        self.assertTrue(is_keyframe)
+        self.assertEqual(decoded, rows)
+
+    def test_bw_compact_is_smaller_than_legacy_rle_for_long_runs(self):
+        rows = [[0] * 30 + [1] * 40 + [0] * 50 + [1] * 60 + [0] * 60]
+        rgb = self.make_bw_rgb(rows)
+        compact, _ = encode_pen_frame_record(
+            rgb, 240, 1, palette="bw", scale=1
+        )
+        legacy = encode_pen_frame(rgb, 240, 1, palette="bw", scale=1)
+        self.assertLess(len(compact), len(legacy) // 2)
+
 class PenSB3BuilderTests(unittest.TestCase):
     def make_vtsb3(
         self, path: Path, frames: list[bytes], fps: int = 30,
@@ -163,6 +201,31 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertIn("sensing_resettimer", opcodes)
             self.assertIn("sensing_timer", opcodes)
             self.assertIn("control_if", opcodes)
+            _validate_project(project, 2)
+
+
+    def test_bw_build_uses_compact_codec_and_native_lookup_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "bw.vtsb3"
+            output = root / "bw.sb3"
+            self.make_vtsb3(source, [make_frame(0), make_frame(1)])
+
+            result = build_pen_sb3(source, output, palette="bw")
+            with zipfile.ZipFile(output) as archive:
+                project = json.loads(archive.read("project.json"))
+
+            stage, sprite = project["targets"]
+            list_entries = list(stage["lists"].values())
+            video_entry = next(item for item in list_entries if item[0] == "video data")
+            alphabet_entry = next(item for item in list_entries if item[0] == "codec alphabet")
+            self.assertEqual(alphabet_entry[1], list(BW_COMPACT_ALPHABET))
+            self.assertEqual(len(video_entry[1]), 2)
+            self.assertTrue(all(item.startswith("B001") for item in video_entry[1]))
+            opcodes = {block["opcode"] for block in sprite["blocks"].values()}
+            self.assertIn("data_itemnumoflist", opcodes)
+            self.assertIn("operator_mathop", opcodes)
+            self.assertEqual(result.palette, "bw")
             _validate_project(project, 2)
 
     def test_every_and_loop_mode(self):
