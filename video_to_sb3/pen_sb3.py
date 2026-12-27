@@ -1278,6 +1278,7 @@ def _build_compact_play_frame_procedure(
     graph.chain(long_extended_set, [long_advance])
     graph.substack(extension_test, "SUBSTACK", short_extended_set)
     graph.substack(extension_test, "SUBSTACK2", long_extended_set)
+    graph.chain(token_color_set, [short_length_set])
     graph.chain(short_length_set, [extended_if])
     graph.substack(extended_if, "SUBSTACK", extension_test)
     direct_advance = change_var(
