@@ -374,7 +374,12 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertTrue(all(item.startswith("B001") for item in video_entry[1]))
             opcodes = {block["opcode"] for block in sprite["blocks"].values()}
             self.assertIn("data_itemnumoflist", opcodes)
+            self.assertIn("data_itemoflist", opcodes)
             self.assertIn("operator_mathop", opcodes)
+            self.assertEqual(
+                next(item for item in list_entries if item[0] == "color palette")[1],
+                ["#000000", "#ffffff"],
+            )
             self.assertEqual(result.palette, "bw")
             _validate_project(project, 2)
 

@@ -2146,6 +2146,7 @@ def _build_bw_compact_play_frame_procedure(
     graph: _Blocks,
     variable_ids: dict[str, str],
     alphabet_list_id: str,
+    color_palette_list_id: str,
     *,
     top_y: int,
 ) -> tuple[str, list[str]]:
@@ -2395,24 +2396,22 @@ def _build_bw_compact_play_frame_procedure(
     graph.chain(later_color_set, [later_length_set])
 
     # Draw the decoded run in black or white.
-    color_if = graph.add(
-        "control_if_else", parent=first_run_if,
-        inputs={"CONDITION": [2, "pending"]},
+    # Resolve black/white with a tiny 2-item lookup list. This avoids
+    # executing an if/else and a color comparison for every horizontal run.
+    palette_index = add_expr(
+        first_run_if, variable(first_run_if, "token color"), 1
     )
-    is_black = equals_expr(color_if, variable(color_if, "token color"), 0)
-    graph.data[color_if]["inputs"]["CONDITION"] = [2, is_black]
-    black = graph.add(
-        "pen_setPenColorToColor", parent=color_if,
-        inputs={"COLOR": _num("#000000", 9)},
+    palette_item = graph.reporter(
+        "data_itemoflist", first_run_if,
+        fields={"LIST": ["color palette", color_palette_list_id]},
+        inputs={"INDEX": _reporter_input(palette_index)},
     )
-    white = graph.add(
-        "pen_setPenColorToColor", parent=color_if,
-        inputs={"COLOR": _num("#ffffff", 9)},
+    set_color = graph.add(
+        "pen_setPenColorToColor", parent=first_run_if,
+        inputs={"COLOR": _reporter_input(palette_item, 9, "#000000")},
     )
-    graph.substack(color_if, "SUBSTACK", black)
-    graph.substack(color_if, "SUBSTACK2", white)
 
-    pen_down = graph.add("pen_penDown", parent=color_if)
+    pen_down = graph.add("pen_penDown", parent=set_color)
     run_minus_one = subtract_expr(pen_down, variable(pen_down, "run length"), 1)
     scaled_run = graph.reporter(
         "operator_multiply", pen_down,
@@ -2436,7 +2435,8 @@ def _build_bw_compact_play_frame_procedure(
     )
 
     graph.substack(row_repeat_until, "SUBSTACK", token_code_set)
-    graph.chain(token_code_set, [first_run_if, color_if, pen_down])
+    graph.chain(token_code_set, [first_run_if, set_color])
+    graph.chain(set_color, [pen_down])
     graph.chain(pen_down, [move])
     graph.chain(move, [pen_up])
     graph.chain(pen_up, [advance_x])
@@ -2733,8 +2733,10 @@ def _make_project(
         alphabet_list_id = _uid()
         lists[alphabet_list_id] = ["codec alphabet", list(BW_COMPACT_ALPHABET)]
         if bw_compact:
+            palette_list_id = _uid()
+            lists[palette_list_id] = ["color palette", ["#000000", "#ffffff"]]
             draw_definition, draw_arg_ids = _build_bw_compact_play_frame_procedure(
-                graph, variable_ids, alphabet_list_id, top_y=30
+                graph, variable_ids, alphabet_list_id, palette_list_id, top_y=30
             )
         else:
             draw_definition, draw_arg_ids = _build_compact_play_frame_procedure(
@@ -2881,11 +2883,11 @@ def _validate_project(project: dict[str, Any], frame_count: int) -> None:
         (entry for entry in list_entries if entry[0] == "color palette"), None
     )
     if color_palette_entry is not None:
-        if len(color_palette_entry[1]) != COLOR16_COUNT or any(
+        if len(color_palette_entry[1]) not in (2, COLOR16_COUNT) or any(
             not isinstance(color, str) or len(color) != 7 or not color.startswith("#")
             for color in color_palette_entry[1]
         ):
-            raise PenSB3Error("カラー16色パレットの内容が不正です。")
+            raise PenSB3Error("Penカラーリストの内容が不正です。")
     if alphabet_entry is not None:
         if alphabet_entry[1] != list(BW_COMPACT_ALPHABET):
             raise PenSB3Error("白黒コンパクトRLEの文字表が一致しません。")
