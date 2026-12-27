@@ -295,6 +295,129 @@ def _decode_bw_compact_frame(code: str, width: int, height: int) -> list[list[in
     return decoded
 
 
+
+def _encode_compact_palette_rows(
+    rows: Any,
+    width: int,
+    *,
+    previous_rows: Any = None,
+) -> str:
+    """Encode 2-bit palette runs using compact 6-bit symbols.
+
+    A symbol stores a 2-bit palette/skip token and a 4-bit run length.
+    Lengths 1..15 take one symbol; longer runs use an escape and one or
+    two extension symbols. Rows are concatenated without separators.
+    """
+    symbols = BW_COMPACT_ALPHABET
+    encoded: list[str] = []
+    for y, row in enumerate(rows):
+        previous_row = None if previous_rows is None else previous_rows[y]
+        values = row.tolist() if hasattr(row, "tolist") else row
+        previous_values = (
+            None if previous_row is None
+            else (previous_row.tolist() if hasattr(previous_row, "tolist") else previous_row)
+        )
+        x = 0
+        while x < width:
+            token = (
+                3 if previous_values is not None
+                and int(values[x]) == int(previous_values[x])
+                else int(values[x])
+            )
+            end = x + 1
+            while end < width:
+                next_token = (
+                    3 if previous_values is not None
+                    and int(values[end]) == int(previous_values[end])
+                    else int(values[end])
+                )
+                if next_token != token:
+                    break
+                end += 1
+            run_length = end - x
+            if run_length <= 15:
+                encoded.append(symbols[token * 16 + run_length])
+            else:
+                encoded.append(symbols[token * 16])
+                extra = run_length - 16
+                if extra <= 31:
+                    encoded.append(symbols[extra])
+                else:
+                    high = extra // 32
+                    low = extra % 32
+                    encoded.extend((symbols[32 + high], symbols[low]))
+            x = end
+    return "".join(encoded)
+
+
+def _decode_compact_palette_frame(
+    code: str,
+    width: int,
+    height: int,
+    previous_rows: list[list[int]] | None = None,
+) -> tuple[list[list[int]], bool]:
+    """Decode F001/D001 compact palette records."""
+    is_keyframe = code.startswith("F001")
+    if not is_keyframe and not code.startswith("D001"):
+        raise PenSB3Error("コンパクトRLEのヘッダーがありません。")
+    if not is_keyframe and (
+        previous_rows is None or len(previous_rows) != height
+    ):
+        raise PenSB3Error("差分フレームを復元するには直前フレームが必要です。")
+    if previous_rows is not None and (
+        len(previous_rows) != height
+        or any(len(row) != width for row in previous_rows)
+    ):
+        raise PenSB3Error("差分元フレームのサイズが一致しません。")
+
+    lookup = {char: index for index, char in enumerate(BW_COMPACT_ALPHABET)}
+    body = code[4:]
+    pos = 0
+
+    def read_symbol() -> int:
+        nonlocal pos
+        if pos >= len(body):
+            raise PenSB3Error("コンパクトRLEが途中で終わっています。")
+        char = body[pos]
+        pos += 1
+        try:
+            return lookup[char]
+        except KeyError as exc:
+            raise PenSB3Error(f"コンパクトRLEに不正な文字があります: {char!r}") from exc
+
+    decoded: list[list[int]] = []
+    for y in range(height):
+        pixels: list[int] = []
+        while len(pixels) < width:
+            token_code = read_symbol()
+            token = token_code // 16
+            short_length = token_code % 16
+            if short_length:
+                run_length = short_length
+            else:
+                extension = read_symbol()
+                if extension < 32:
+                    run_length = 16 + extension
+                else:
+                    run_length = 16 + (extension - 32) * 32 + read_symbol()
+            if run_length < 1 or len(pixels) + run_length > width:
+                raise PenSB3Error(f"コンパクトRLE行{y}のラン長が不正です。")
+            if token == 3:
+                if is_keyframe or previous_rows is None:
+                    raise PenSB3Error("キーフレームに差分スキップトークンがあります。")
+                start = len(pixels)
+                pixels.extend(previous_rows[y][start:start + run_length])
+            elif token in (0, 1, 2):
+                pixels.extend([token] * run_length)
+            else:
+                raise PenSB3Error(f"コンパクトRLEに不正な色コードがあります: {token}")
+        decoded.append(pixels)
+
+    if pos != len(body):
+        raise PenSB3Error("コンパクトRLEに余分なデータがあります。")
+    return decoded, is_keyframe
+
+
 def encode_pen_frame_record(
     rgb: bytes,
     width: int,
@@ -326,12 +449,14 @@ def encode_pen_frame_record(
         if any(len(previous_rows[y]) != out_width for y in range(out_height)):
             raise PenSB3Error("差分元フレームの幅が一致しません。")
 
-    full_body = _encode_palette_rows(rows, out_width)
+    full_body = _encode_compact_palette_rows(rows, out_width)
     if previous_rows is not None and not force_keyframe:
-        delta_body = _encode_palette_rows(rows, out_width, previous_rows=previous_rows)
+        delta_body = _encode_compact_palette_rows(
+            rows, out_width, previous_rows=previous_rows
+        )
         if len(delta_body) < len(full_body):
-            return "D000" + delta_body, rows
-    return "F000" + full_body, rows
+            return "D001" + delta_body, rows
+    return "F001" + full_body, rows
 
 
 def decode_pen_frame(code: str, width: int, height: int) -> list[list[int]]:
@@ -370,6 +495,10 @@ def decode_pen_frame_record(
     """Decode compact monochrome, F000/D000, and untagged legacy records."""
     if code.startswith("B001"):
         return _decode_bw_compact_frame(code, width, height), True
+    if code.startswith(("F001", "D001")):
+        return _decode_compact_palette_frame(
+            code, width, height, previous_rows
+        )
     if not code.startswith(("F000", "D000")):
         return decode_pen_frame(code, width, height), True
 
@@ -877,6 +1006,431 @@ def _build_play_frame_procedure(graph: _Blocks, variable_ids: dict[str, str], *,
     return definition, arg_ids
 
 
+
+
+
+def _build_compact_play_frame_procedure(
+    graph: _Blocks,
+    variable_ids: dict[str, str],
+    alphabet_list_id: str,
+    *,
+    top_y: int,
+) -> tuple[str, list[str]]:
+    """Build a native Scratch decoder for F001/D001 2-bit run records."""
+    definition, _prototype, arg_ids = _add_procedure_header(
+        graph, "draw frame width %s height %s pixel %s code %s",
+        ["width", "height", "pixel", "code"], warp=True, top_level=True,
+    )
+    graph.data[definition]["y"] = top_y
+
+    def set_var(parent: str, key: str, value: list[Any]) -> str:
+        return graph.add(
+            "data_setvariableto", parent=parent,
+            fields={"VARIABLE": [key, variable_ids[key]]},
+            inputs={"VALUE": value},
+        )
+
+    def change_var(parent: str, key: str, value: list[Any]) -> str:
+        return graph.add(
+            "data_changevariableby", parent=parent,
+            fields={"VARIABLE": [key, variable_ids[key]]},
+            inputs={"VALUE": value},
+        )
+
+    def variable(parent: str, key: str) -> str:
+        return _variable(graph, parent, key, variable_ids[key])
+
+    def add_expr(parent: str, left: str, right: int) -> str:
+        return graph.reporter(
+            "operator_add", parent,
+            inputs={"NUM1": _reporter_input(left), "NUM2": _num(right)},
+        )
+
+    def subtract_expr(parent: str, left: str, right: int) -> str:
+        return graph.reporter(
+            "operator_subtract", parent,
+            inputs={"NUM1": _reporter_input(left), "NUM2": _num(right)},
+        )
+
+    def multiply_expr(parent: str, left: str, right: int) -> str:
+        return graph.reporter(
+            "operator_multiply", parent,
+            inputs={"NUM1": _reporter_input(left), "NUM2": _num(right)},
+        )
+
+    def mod_expr(parent: str, left: str, right: int) -> str:
+        return graph.reporter(
+            "operator_mod", parent,
+            inputs={"NUM1": _reporter_input(left), "NUM2": _num(right)},
+        )
+
+    def equals_expr(parent: str, left: str, right: int | str) -> str:
+        return graph.reporter(
+            "operator_equals", parent,
+            inputs={
+                "OPERAND1": _reporter_input(left),
+                "OPERAND2": _num(right, 10 if isinstance(right, str) else 4),
+            },
+        )
+
+    def alphabet_index(parent: str, char_index: str) -> str:
+        char = _letter_of(graph, parent, char_index)
+        item_number = graph.reporter(
+            "data_itemnumoflist", parent,
+            fields={"LIST": ["codec alphabet", alphabet_list_id]},
+            inputs={"ITEM": _reporter_input(char, 10, "")},
+        )
+        return graph.reporter(
+            "operator_subtract", parent,
+            inputs={"NUM1": _reporter_input(item_number), "NUM2": _num(1)},
+        )
+
+    width_arg, height_arg, pixel_arg, _code_arg = arg_ids
+
+    # F001 is a keyframe and clears the screen; D001 is painted over the prior frame.
+    clear_if = graph.add(
+        "control_if", parent=definition,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    code_for_mode = _arg(graph, clear_if, "code")
+    mode_char = graph.reporter(
+        "operator_letter_of", clear_if,
+        inputs={"STRING": _reporter_input(code_for_mode, 10, ""),
+                "LETTER": _num(1)},
+    )
+    is_keyframe = graph.reporter(
+        "operator_equals", clear_if,
+        inputs={"OPERAND1": _reporter_input(mode_char, 10, "F"),
+                "OPERAND2": _num("F", 10)},
+    )
+    graph.data[clear_if]["inputs"]["CONDITION"] = [2, is_keyframe]
+    clear = graph.add("pen_clear", parent=clear_if)
+    graph.substack(clear_if, "SUBSTACK", clear)
+    pen_size = graph.add(
+        "pen_setPenSizeTo", parent=clear_if,
+        inputs={"SIZE": _reporter_input(_arg(graph, clear_if, "pixel"), 4, "1")},
+    )
+
+    progress_set = set_var(pen_size, "encode progress", _num(5))
+    row_index_set = set_var(progress_set, "row index", _num(0))
+
+    # Position at the top-left pixel center.
+    width_report = _arg(graph, row_index_set, "width")
+    pixel_report = _arg(graph, row_index_set, "pixel")
+    scaled_width = graph.reporter(
+        "operator_multiply", row_index_set,
+        inputs={"NUM1": _reporter_input(width_report), "NUM2": _reporter_input(pixel_report)},
+    )
+    left_edge = graph.reporter(
+        "operator_divide", row_index_set,
+        inputs={"NUM1": _reporter_input(scaled_width), "NUM2": _num(-2)},
+    )
+    half_pixel = graph.reporter(
+        "operator_divide", row_index_set,
+        inputs={"NUM1": _reporter_input(_arg(graph, row_index_set, "pixel")),
+                "NUM2": _num(2)},
+    )
+    left_x = graph.reporter(
+        "operator_add", row_index_set,
+        inputs={"NUM1": _reporter_input(left_edge), "NUM2": _reporter_input(half_pixel)},
+    )
+    height_report = _arg(graph, row_index_set, "height")
+    scaled_height = graph.reporter(
+        "operator_multiply", row_index_set,
+        inputs={"NUM1": _reporter_input(height_report),
+                "NUM2": _reporter_input(_arg(graph, row_index_set, "pixel"))},
+    )
+    top_edge = graph.reporter(
+        "operator_divide", row_index_set,
+        inputs={"NUM1": _reporter_input(scaled_height), "NUM2": _num(2)},
+    )
+    top_half_pixel = graph.reporter(
+        "operator_divide", row_index_set,
+        inputs={"NUM1": _reporter_input(_arg(graph, row_index_set, "pixel")),
+                "NUM2": _num(2)},
+    )
+    top_y = graph.reporter(
+        "operator_subtract", row_index_set,
+        inputs={"NUM1": _reporter_input(top_edge), "NUM2": _reporter_input(top_half_pixel)},
+    )
+    goto = graph.add(
+        "motion_gotoxy", parent=row_index_set,
+        inputs={"X": _reporter_input(left_x), "Y": _reporter_input(top_y)},
+    )
+
+    row_loop = graph.add("control_repeat", parent=goto)
+    graph.data[row_loop]["inputs"]["TIMES"] = _reporter_input(
+        _arg(graph, row_loop, "height"), 6, "1"
+    )
+    row_progress_reset = set_var(row_loop, "row progress", _num(0))
+
+    row_repeat_until = graph.add("control_repeat_until", parent=row_progress_reset)
+    row_complete = graph.reporter(
+        "operator_equals", row_repeat_until,
+        inputs={
+            "OPERAND1": _reporter_input(variable(row_repeat_until, "row progress")),
+            "OPERAND2": _reporter_input(_arg(graph, row_repeat_until, "width")),
+        },
+    )
+    graph.data[row_repeat_until]["inputs"]["CONDITION"] = [2, row_complete]
+
+    token_index = alphabet_index(
+        row_repeat_until, variable(row_repeat_until, "encode progress")
+    )
+    token_code_set = set_var(
+        row_repeat_until, "token code", _reporter_input(token_index)
+    )
+    token_division = graph.reporter(
+        "operator_divide", token_code_set,
+        inputs={"NUM1": _reporter_input(variable(token_code_set, "token code")),
+                "NUM2": _num(16)},
+    )
+    token_color_floor = graph.reporter(
+        "operator_mathop", token_code_set,
+        fields={"OPERATOR": ["floor", None]},
+        inputs={"NUM": _reporter_input(token_division)},
+    )
+    token_color_set = set_var(
+        token_code_set, "token color", _reporter_input(token_color_floor)
+    )
+    short_length = mod_expr(
+        token_color_set, variable(token_color_set, "token code"), 16
+    )
+    short_length_set = set_var(
+        token_color_set, "run length", _reporter_input(short_length)
+    )
+
+    extended_if = graph.add(
+        "control_if_else", parent=short_length_set,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_extended = equals_expr(
+        extended_if, variable(extended_if, "run length"), 0
+    )
+    graph.data[extended_if]["inputs"]["CONDITION"] = [2, is_extended]
+
+    # For a long run, extension<32 is one extra symbol; extension>=32
+    # carries a five-bit high part followed by a five-bit low part.
+    extension_first_index = add_expr(
+        extended_if, variable(extended_if, "encode progress"), 1
+    )
+    extension_first = alphabet_index(extended_if, extension_first_index)
+    extension_test = graph.add(
+        "control_if_else", parent=extended_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    extension_is_short = graph.reporter(
+        "operator_lt", extension_test,
+        inputs={"OPERAND1": _reporter_input(extension_first),
+                "OPERAND2": _num(32)},
+    )
+    graph.data[extension_test]["inputs"]["CONDITION"] = [2, extension_is_short]
+
+    short_extended_length = graph.reporter(
+        "operator_add", extension_test,
+        inputs={"NUM1": _num(16), "NUM2": _reporter_input(extension_first)},
+    )
+    short_extended_set = set_var(
+        extension_test, "run length", _reporter_input(short_extended_length)
+    )
+    short_advance = change_var(
+        extension_test, "encode progress", _num(2)
+    )
+    graph.chain(short_extended_set, [short_advance])
+
+    extension_low_index = add_expr(
+        extension_test, variable(extension_test, "encode progress"), 2
+    )
+    extension_low = alphabet_index(extension_test, extension_low_index)
+    extension_first_for_length_index = add_expr(
+        extension_test, variable(extension_test, "encode progress"), 1
+    )
+    extension_first_for_length = alphabet_index(
+        extension_test, extension_first_for_length_index
+    )
+    extension_high_adjusted = subtract_expr(
+        extension_test, extension_first_for_length, 32
+    )
+    high_times_32 = multiply_expr(extension_test, extension_high_adjusted, 32)
+    high_low_combined = graph.reporter(
+        "operator_add", extension_test,
+        inputs={"NUM1": _reporter_input(high_times_32),
+                "NUM2": _reporter_input(extension_low)},
+    )
+    long_extended_length = graph.reporter(
+        "operator_add", extension_test,
+        inputs={"NUM1": _num(16), "NUM2": _reporter_input(high_low_combined)},
+    )
+    long_extended_set = set_var(
+        extension_test, "run length", _reporter_input(long_extended_length)
+    )
+    long_advance = change_var(
+        extension_test, "encode progress", _num(3)
+    )
+    graph.chain(long_extended_set, [long_advance])
+    graph.substack(extension_test, "SUBSTACK", short_extended_set)
+    graph.substack(extension_test, "SUBSTACK2", long_extended_set)
+    graph.chain(short_length_set, [extended_if])
+    graph.substack(extended_if, "SUBSTACK", extension_test)
+    direct_advance = change_var(
+        extended_if, "encode progress", _num(1)
+    )
+    graph.substack(extended_if, "SUBSTACK2", direct_advance)
+
+    # Token 3 is an unchanged span in D001; move over it without painting.
+    skip_if = graph.add(
+        "control_if_else", parent=extended_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_skip = equals_expr(skip_if, variable(skip_if, "token color"), 3)
+    graph.data[skip_if]["inputs"]["CONDITION"] = [2, is_skip]
+
+    skip_up = graph.add("pen_penUp", parent=skip_if)
+    skip_distance = multiply_expr(
+        skip_if, variable(skip_if, "run length"), 1
+    )
+    skip_pixel = _arg(graph, skip_if, "pixel")
+    skip_scaled = graph.reporter(
+        "operator_multiply", skip_if,
+        inputs={"NUM1": _reporter_input(skip_distance),
+                "NUM2": _reporter_input(skip_pixel)},
+    )
+    skip_move = graph.add(
+        "motion_changexby", parent=skip_up,
+        inputs={"DX": _reporter_input(skip_scaled)},
+    )
+    graph.substack(skip_if, "SUBSTACK", skip_up)
+    graph.chain(skip_up, [skip_move])
+
+    color_if = graph.add(
+        "control_if_else", parent=skip_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_black = equals_expr(color_if, variable(color_if, "token color"), 0)
+    graph.data[color_if]["inputs"]["CONDITION"] = [2, is_black]
+    black = graph.add(
+        "pen_setPenColorToColor", parent=color_if,
+        inputs={"COLOR": _num("#000000", 9)},
+    )
+    second_color_if = graph.add(
+        "control_if_else", parent=color_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_white = equals_expr(second_color_if, variable(second_color_if, "token color"), 1)
+    graph.data[second_color_if]["inputs"]["CONDITION"] = [2, is_white]
+    white = graph.add(
+        "pen_setPenColorToColor", parent=second_color_if,
+        inputs={"COLOR": _num("#ffffff", 9)},
+    )
+    gray_if = graph.add(
+        "control_if_else", parent=second_color_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    even_row = graph.reporter(
+        "operator_equals", gray_if,
+        inputs={
+            "OPERAND1": _reporter_input(
+                graph.reporter(
+                    "operator_mod", gray_if,
+                    inputs={"NUM1": _reporter_input(variable(gray_if, "row index")),
+                            "NUM2": _num(2)},
+                )
+            ),
+            "OPERAND2": _num(0),
+        },
+    )
+    graph.data[gray_if]["inputs"]["CONDITION"] = [2, even_row]
+    gray_black = graph.add(
+        "pen_setPenColorToColor", parent=gray_if,
+        inputs={"COLOR": _num("#000000", 9)},
+    )
+    gray_white = graph.add(
+        "pen_setPenColorToColor", parent=gray_if,
+        inputs={"COLOR": _num("#ffffff", 9)},
+    )
+    graph.substack(gray_if, "SUBSTACK", gray_black)
+    graph.substack(gray_if, "SUBSTACK2", gray_white)
+    graph.substack(second_color_if, "SUBSTACK", white)
+    graph.substack(second_color_if, "SUBSTACK2", gray_if)
+    graph.substack(color_if, "SUBSTACK", black)
+    graph.substack(color_if, "SUBSTACK2", second_color_if)
+
+    pen_down = graph.add("pen_penDown", parent=color_if)
+    run_minus_one = subtract_expr(pen_down, variable(pen_down, "run length"), 1)
+    drawn_distance = graph.reporter(
+        "operator_multiply", pen_down,
+        inputs={"NUM1": _reporter_input(run_minus_one),
+                "NUM2": _reporter_input(_arg(graph, pen_down, "pixel"))},
+    )
+    draw_move = graph.add(
+        "motion_changexby", parent=pen_down,
+        inputs={"DX": _reporter_input(drawn_distance)},
+    )
+    pen_up = graph.add("pen_penUp", parent=draw_move)
+    advance_x = graph.add(
+        "motion_changexby", parent=pen_up,
+        inputs={"DX": _reporter_input(_arg(graph, pen_up, "pixel"))},
+    )
+    graph.substack(skip_if, "SUBSTACK2", color_if)
+    graph.chain(color_if, [pen_down])
+    graph.chain(pen_down, [draw_move])
+    graph.chain(draw_move, [pen_up])
+    graph.chain(pen_up, [advance_x])
+
+    row_progress_add = change_var(
+        skip_if, "row progress",
+        _reporter_input(variable(skip_if, "run length")),
+    )
+    graph.chain(extended_if, [skip_if])
+    graph.chain(skip_if, [row_progress_add])
+
+    # Return to the left edge and advance one full Pen pixel row.
+    reset_width = _arg(graph, row_repeat_until, "width")
+    reset_pixel = _arg(graph, row_repeat_until, "pixel")
+    reset_scaled_width = graph.reporter(
+        "operator_multiply", row_repeat_until,
+        inputs={"NUM1": _reporter_input(reset_width),
+                "NUM2": _reporter_input(reset_pixel)},
+    )
+    reset_left_edge = graph.reporter(
+        "operator_divide", row_repeat_until,
+        inputs={"NUM1": _reporter_input(reset_scaled_width), "NUM2": _num(-2)},
+    )
+    reset_half_pixel = graph.reporter(
+        "operator_divide", row_repeat_until,
+        inputs={"NUM1": _reporter_input(_arg(graph, row_repeat_until, "pixel")),
+                "NUM2": _num(2)},
+    )
+    reset_left_x = graph.reporter(
+        "operator_add", row_repeat_until,
+        inputs={"NUM1": _reporter_input(reset_left_edge),
+                "NUM2": _reporter_input(reset_half_pixel)},
+    )
+    reset_x = graph.add(
+        "motion_setx", parent=row_repeat_until,
+        inputs={"X": _reporter_input(reset_left_x)},
+    )
+    negative_y = graph.reporter(
+        "operator_multiply", row_repeat_until,
+        inputs={"NUM1": _reporter_input(_arg(graph, row_repeat_until, "pixel")),
+                "NUM2": _num(-1)},
+    )
+    move_down = graph.add(
+        "motion_changeyby", parent=reset_x,
+        inputs={"DY": _reporter_input(negative_y)},
+    )
+    row_index_add = change_var(row_repeat_until, "row index", _num(1))
+
+    graph.substack(row_loop, "SUBSTACK", row_progress_reset)
+    graph.chain(row_progress_reset, [row_repeat_until])
+    graph.chain(row_repeat_until, [reset_x, move_down, row_index_add])
+    graph.chain(goto, [row_loop])
+    graph.chain(row_index_set, [goto])
+    graph.chain(progress_set, [row_index_set])
+    graph.chain(pen_size, [progress_set])
+    graph.chain(clear_if, [pen_size])
+    graph.chain(definition, [clear_if])
+    return definition, arg_ids
 
 
 def _build_bw_compact_play_frame_procedure(
@@ -1427,12 +1981,13 @@ def _make_project(
     fps: Fraction,
     loop: bool,
     bw_compact: bool = False,
+    compact_codec: bool = False,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     graph = _Blocks()
     variable_ids = {"frame": _uid()}
     list_id = _uid()
     lists = {list_id: ["video data", video_data]}
-    if bw_compact:
+    if compact_codec:
         variable_ids.update({
             "encode progress": _uid(),
             "row progress": _uid(),
@@ -1440,11 +1995,18 @@ def _make_project(
             "token color": _uid(),
             "run length": _uid(),
         })
+        if not bw_compact:
+            variable_ids["row index"] = _uid()
         alphabet_list_id = _uid()
         lists[alphabet_list_id] = ["codec alphabet", list(BW_COMPACT_ALPHABET)]
-        draw_definition, draw_arg_ids = _build_bw_compact_play_frame_procedure(
-            graph, variable_ids, alphabet_list_id, top_y=30
-        )
+        if bw_compact:
+            draw_definition, draw_arg_ids = _build_bw_compact_play_frame_procedure(
+                graph, variable_ids, alphabet_list_id, top_y=30
+            )
+        else:
+            draw_definition, draw_arg_ids = _build_compact_play_frame_procedure(
+                graph, variable_ids, alphabet_list_id, top_y=30
+            )
     else:
         variable_ids.update({
             "encode progress": _uid(),
@@ -1492,7 +2054,7 @@ def _make_project(
     stage["variables"] = {
         variable_ids["frame"]: ["frame", 1],
     }
-    if bw_compact:
+    if compact_codec:
         stage["variables"].update({
             variable_ids["encode progress"]: ["encode progress", 5],
             variable_ids["row progress"]: ["row progress", 0],
@@ -1500,6 +2062,8 @@ def _make_project(
             variable_ids["token color"]: ["token color", 0],
             variable_ids["run length"]: ["run length", 1],
         })
+        if not bw_compact:
+            stage["variables"][variable_ids["row index"]] = ["row index", 0]
     else:
         stage["variables"].update({
             variable_ids["encode progress"]: ["encode progress", 0],
@@ -1721,6 +2285,7 @@ def build_pen_sb3(
                 fps=fps,
                 loop=loop,
                 bw_compact=(palette == "bw"),
+                compact_codec=True,
             )
             _validate_project(project, selected_count)
 

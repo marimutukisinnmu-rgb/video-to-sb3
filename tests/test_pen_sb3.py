@@ -86,11 +86,11 @@ class PenFrameEncodingTests(unittest.TestCase):
         first, previous_rows = encode_pen_frame_record(
             bytes(previous), width, height, scale=1
         )
-        self.assertTrue(first.startswith("F000"))
+        self.assertTrue(first.startswith("F001"))
         second, current_rows = encode_pen_frame_record(
             bytes(current), width, height, scale=1, previous_rows=previous_rows
         )
-        self.assertTrue(second.startswith("D000"))
+        self.assertTrue(second.startswith("D001"))
         previous_list = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
         restored, is_keyframe = decode_pen_frame_record(
             second, width, height, previous_rows=previous_list
@@ -108,7 +108,7 @@ class PenFrameEncodingTests(unittest.TestCase):
         forced, _rows = encode_pen_frame_record(
             frame, 4, 2, previous_rows=previous_rows, force_keyframe=True
         )
-        self.assertTrue(forced.startswith("F000"))
+        self.assertTrue(forced.startswith("F001"))
 
     def test_invalid_scale_and_rle_width(self):
         with self.assertRaises(PenSB3Error):
@@ -183,8 +183,12 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertEqual(project["extensions"], ["pen"])
             self.assertEqual(project["meta"]["vm"], "16.0.1")
             stage, sprite = project["targets"]
-            self.assertEqual(len(stage["lists"]), 1)
+            self.assertEqual(len(stage["lists"]), 2)
             self.assertEqual(next(iter(stage["lists"].values()))[0], "video data")
+            self.assertEqual(
+                next(item for item in stage["lists"].values() if item[0] == "codec alphabet")[1],
+                list(BW_COMPACT_ALPHABET),
+            )
             self.assertEqual(len(next(iter(stage["lists"].values()))[1]), 2)
             self.assertEqual(len(sprite["costumes"]), 1)
             self.assertFalse(sprite["visible"])
@@ -203,6 +207,28 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertIn("control_if", opcodes)
             _validate_project(project, 2)
 
+
+
+    def test_three_tone_build_uses_compact_delta_codec(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "compact.vtsb3"
+            output = root / "compact.sb3"
+            self.make_vtsb3(source, [make_frame(0), make_frame(0), make_frame(1)])
+
+            result = build_pen_sb3(source, output, palette="three-tone")
+            with zipfile.ZipFile(output) as archive:
+                project = json.loads(archive.read("project.json"))
+
+            stage, sprite = project["targets"]
+            video_entry = next(item for item in stage["lists"].values() if item[0] == "video data")
+            self.assertTrue(video_entry[1][0].startswith("F001"))
+            self.assertTrue(video_entry[1][1].startswith(("F001", "D001")))
+            self.assertEqual(len(video_entry[1]), 3)
+            opcodes = {block["opcode"] for block in sprite["blocks"].values()}
+            self.assertIn("data_itemnumoflist", opcodes)
+            _validate_project(project, 3)
+            self.assertGreater(result.encoded_data_bytes, 0)
 
     def test_bw_build_uses_compact_codec_and_native_lookup_table(self):
         with tempfile.TemporaryDirectory() as directory:
