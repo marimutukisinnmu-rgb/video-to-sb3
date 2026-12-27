@@ -1211,24 +1211,32 @@ def _build_compact_play_frame_procedure(
 
     # For a long run, extension<32 is one extra symbol; extension>=32
     # carries a five-bit high part followed by a five-bit low part.
-    extension_first_index = add_expr(
-        extended_if, variable(extended_if, "encode progress"), 1
-    )
-    extension_first = alphabet_index(extended_if, extension_first_index)
     extension_test = graph.add(
         "control_if_else", parent=extended_if,
         inputs={"CONDITION": [2, "pending"]},
     )
+    extension_first_for_test_index = add_expr(
+        extension_test, variable(extension_test, "encode progress"), 1
+    )
+    extension_first_for_test = alphabet_index(
+        extension_test, extension_first_for_test_index
+    )
     extension_is_short = graph.reporter(
         "operator_lt", extension_test,
-        inputs={"OPERAND1": _reporter_input(extension_first),
+        inputs={"OPERAND1": _reporter_input(extension_first_for_test),
                 "OPERAND2": _num(32)},
     )
     graph.data[extension_test]["inputs"]["CONDITION"] = [2, extension_is_short]
 
+    extension_first_for_short_index = add_expr(
+        extension_test, variable(extension_test, "encode progress"), 1
+    )
+    extension_first_for_short = alphabet_index(
+        extension_test, extension_first_for_short_index
+    )
     short_extended_length = graph.reporter(
         "operator_add", extension_test,
-        inputs={"NUM1": _num(16), "NUM2": _reporter_input(extension_first)},
+        inputs={"NUM1": _num(16), "NUM2": _reporter_input(extension_first_for_short)},
     )
     short_extended_set = set_var(
         extension_test, "run length", _reporter_input(short_extended_length)
