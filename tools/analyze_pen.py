@@ -13,7 +13,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from video_to_sb3.container import VTSB3Reader
-from video_to_sb3.pen_sb3 import encode_pen_frame
+from video_to_sb3.pen_sb3 import (
+    _build_adaptive_color16_palette,
+    _build_color16_lookup,
+    encode_pen_frame,
+    encode_pen_frame_record,
+)
 
 SCRATCH_PROJECT_JSON_LIMIT = 5_000_000
 PROJECT_JSON_FIXED_RESERVE = 128 * 1024
@@ -53,7 +58,7 @@ def analyze_vtsb3(
     sample_every: int = 30,
     every: int = 1,
     scale: int = 2,
-    palette: str = "three-tone",
+    palette: str = "color16",
     threshold: int = 128,
 ) -> dict:
     if sample_every < 1 or every < 1:
@@ -61,7 +66,14 @@ def analyze_vtsb3(
     if scale < 1:
         raise ValueError("scale must be >= 1")
 
+    color_palette = None
+    color_lookup = None
+    if palette == "color16":
+        color_palette = _build_adaptive_color16_palette(path, scale=scale)
+        color_lookup = _build_color16_lookup(color_palette)
+
     sampled: list[PenFrameStats] = []
+    previous_rows = None
     with VTSB3Reader(path) as reader:
         header = reader.header
         if header.width % scale or header.height % scale:
@@ -77,17 +89,42 @@ def analyze_vtsb3(
         for frame_index, rgb in enumerate(reader.frames()):
             if frame_index % every:
                 continue
-            if selected_index % sample_every == 0:
+            if palette == "color16":
+                code, current_rows = encode_pen_frame_record(
+                    rgb, header.width, header.height,
+                    palette="color16", scale=scale,
+                    previous_rows=previous_rows,
+                    force_keyframe=(selected_index % header.keyframe_interval == 0),
+                    color_palette=color_palette,
+                    color_lookup=color_lookup,
+                )
+                row_values = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+                spans = 0
+                single_spans = 0
+                for row in row_values:
+                    start = 0
+                    for x in range(1, len(row) + 1):
+                        if x == len(row) or row[x] != row[start]:
+                            run_length = x - start
+                            spans += 1
+                            if run_length == 1:
+                                single_spans += 1
+                            start = x
+                previous_rows = current_rows
+                encoded_bytes = len(code.encode("ascii"))
+            elif selected_index % sample_every == 0:
                 code = encode_pen_frame(
                     rgb, header.width, header.height,
                     palette=palette, threshold=threshold, scale=scale,
                 )
                 spans, single_spans = count_rle_spans(code)
+                encoded_bytes = len(code.encode("ascii"))
+            if selected_index % sample_every == 0:
                 sampled.append(PenFrameStats(
                     frame_index=frame_index,
                     horizontal_spans=spans,
                     single_pixel_spans=single_spans,
-                    encoded_bytes=len(code.encode("ascii")),
+                    encoded_bytes=encoded_bytes,
                 ))
             selected_index += 1
 
@@ -154,8 +191,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Match build-pen frame skipping (default: 1)")
     parser.add_argument("--scale", type=int, default=2,
                         help="Average-downsample factor (default: 2; 480x360 becomes 240x180)")
-    parser.add_argument("--palette", choices=("bw", "three-tone", "ordered"),
-                        default="three-tone")
+    parser.add_argument("--palette", choices=("color16", "bw", "three-tone", "ordered"),
+                        default="color16")
     parser.add_argument("--threshold", type=int, default=128,
                         help="Monochrome threshold for --palette bw (0..255)")
     args = parser.parse_args(argv)

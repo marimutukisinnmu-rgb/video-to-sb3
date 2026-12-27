@@ -11,6 +11,7 @@ from video_to_sb3.container import VTSB3Writer
 from video_to_sb3.pen_sb3 import (
     PenSB3Error,
     BW_COMPACT_ALPHABET,
+    _build_color16_lookup,
     _make_project,
     _validate_project,
     build_pen_sb3,
@@ -84,11 +85,12 @@ class PenFrameEncodingTests(unittest.TestCase):
         current[offset:offset + 3] = b"\x80\x80\x80"
 
         first, previous_rows = encode_pen_frame_record(
-            bytes(previous), width, height, scale=1
+            bytes(previous), width, height, scale=1, palette="three-tone"
         )
         self.assertTrue(first.startswith("F001"))
         second, current_rows = encode_pen_frame_record(
-            bytes(current), width, height, scale=1, previous_rows=previous_rows
+            bytes(current), width, height, scale=1, previous_rows=previous_rows,
+            palette="three-tone",
         )
         self.assertTrue(second.startswith("D001"))
         previous_list = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
@@ -104,9 +106,12 @@ class PenFrameEncodingTests(unittest.TestCase):
 
     def test_temporal_encoder_forces_periodic_full_keyframes(self):
         frame = bytes([0, 0, 0] * 8)
-        _first, previous_rows = encode_pen_frame_record(frame, 4, 2)
+        _first, previous_rows = encode_pen_frame_record(
+            frame, 4, 2, palette="three-tone"
+        )
         forced, _rows = encode_pen_frame_record(
-            frame, 4, 2, previous_rows=previous_rows, force_keyframe=True
+            frame, 4, 2, palette="three-tone",
+            previous_rows=previous_rows, force_keyframe=True
         )
         self.assertTrue(forced.startswith("F001"))
 
@@ -117,6 +122,116 @@ class PenFrameEncodingTests(unittest.TestCase):
             encode_pen_frame(b"\x00" * (1000 * 3), 1000, 1, scale=1)
 
 
+
+
+class Color16EncodingTests(unittest.TestCase):
+    def test_color16_uses_temporal_skip_for_sparse_changes(self):
+        palette = [
+            (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255),
+            (255, 255, 0), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+            (128, 0, 0), (0, 128, 0), (0, 0, 128), (128, 128, 0),
+            (128, 0, 128), (0, 128, 128), (128, 128, 128), (220, 220, 220),
+        ]
+        lookup = _build_color16_lookup(palette)
+        width, height = 140, 1
+        original = bytearray()
+        for x in range(width):
+            original.extend(palette[x % 16])
+        first, previous_rows = encode_pen_frame_record(
+            bytes(original), width, height, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        changed = bytearray(original)
+        for x in range(60, 63):
+            changed[x * 3:x * 3 + 3] = bytes(palette[7])
+        second, current_rows = encode_pen_frame_record(
+            bytes(changed), width, height, palette="color16", scale=1,
+            previous_rows=previous_rows, color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(first.startswith("C016"))
+        self.assertTrue(second.startswith("E016"))
+        restored, is_keyframe = decode_pen_frame_record(
+            second, width, height,
+            previous_rows=previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows,
+        )
+        expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+        self.assertFalse(is_keyframe)
+        self.assertEqual(restored, expected)
+        self.assertLess(len(second), len(first))
+
+    def test_color16_extended_run_length_round_trip(self):
+        palette = [(x * 17, x * 17, 255 - x * 17) for x in range(16)]
+        lookup = _build_color16_lookup(palette)
+        rgb = bytes(palette[5]) * (140 * 2)
+        code, rows = encode_pen_frame_record(
+            rgb, 140, 2, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(code.startswith("C016"))
+        decoded, keyframe = decode_pen_frame_record(code, 140, 2)
+        expected = rows.tolist() if hasattr(rows, "tolist") else rows
+        self.assertTrue(keyframe)
+        self.assertEqual(decoded, expected)
+
+    def test_color16_keyframe_and_temporal_delta_round_trip(self):
+        palette = [
+            (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255),
+            (255, 255, 0), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+            (128, 0, 0), (0, 128, 0), (0, 0, 128), (128, 128, 0),
+            (128, 0, 128), (0, 128, 128), (128, 128, 128), (220, 220, 220),
+        ]
+        lookup = _build_color16_lookup(palette)
+        width, height = 16, 2
+        first_rgb = bytearray()
+        for y in range(height):
+            for x in range(width):
+                color = palette[(x + y) % 16]
+                first_rgb.extend(color)
+        first, previous_rows = encode_pen_frame_record(
+            bytes(first_rgb), width, height, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(first.startswith("C016"))
+
+        second_rgb = bytearray(first_rgb)
+        second_rgb[5 * 3:5 * 3 + 3] = bytes(palette[7])
+        second, current_rows = encode_pen_frame_record(
+            bytes(second_rgb), width, height, palette="color16", scale=1,
+            previous_rows=previous_rows, color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(second.startswith(("C016", "E016")))
+        old_rows = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
+        restored, is_keyframe = decode_pen_frame_record(
+            second, width, height, previous_rows=old_rows
+        )
+        expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+        self.assertEqual(restored, expected)
+        self.assertIn(is_keyframe, (True, False))
+
+    def test_default_builder_preserves_color_palette_in_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "color.vtsb3"
+            output = root / "color.sb3"
+            frames = []
+            for _frame in range(2):
+                data = bytearray()
+                colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
+                for y in range(360):
+                    for x in range(480):
+                        data.extend(colors[(x // 120) % 4])
+                frames.append(bytes(data))
+            self.make_vtsb3(source, frames)
+            result = build_pen_sb3(source, output)
+            with zipfile.ZipFile(output) as archive:
+                project = json.loads(archive.read("project.json"))
+            stage = project["targets"][0]
+            palette_entry = next(item for item in stage["lists"].values() if item[0] == "color palette")
+            video_entry = next(item for item in stage["lists"].values() if item[0] == "video data")
+            self.assertEqual(len(palette_entry[1]), 16)
+            self.assertTrue(video_entry[1][0].startswith("C016"))
+            self.assertEqual(result.palette, "color16")
+            _validate_project(project, 2)
 
 class BWCompactEncodingTests(unittest.TestCase):
     @staticmethod
@@ -183,11 +298,15 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertEqual(project["extensions"], ["pen"])
             self.assertEqual(project["meta"]["vm"], "16.0.1")
             stage, sprite = project["targets"]
-            self.assertEqual(len(stage["lists"]), 2)
+            self.assertEqual(len(stage["lists"]), 3)
             self.assertEqual(next(iter(stage["lists"].values()))[0], "video data")
             self.assertEqual(
                 next(item for item in stage["lists"].values() if item[0] == "codec alphabet")[1],
                 list(BW_COMPACT_ALPHABET),
+            )
+            self.assertEqual(
+                len(next(item for item in stage["lists"].values() if item[0] == "color palette")[1]),
+                16,
             )
             self.assertEqual(len(next(iter(stage["lists"].values()))[1]), 2)
             self.assertEqual(len(sprite["costumes"]), 1)

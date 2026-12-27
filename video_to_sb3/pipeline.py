@@ -117,7 +117,7 @@ def convert_video_to_pen_sb3(
     fit: str = "contain",
     keyframe_interval: int = 30,
     compression_level: int = 1,
-    palette: str = "three-tone",
+    palette: str = "color16",
     threshold: int = 128,
     scale: int = 2,
     every: int = 1,

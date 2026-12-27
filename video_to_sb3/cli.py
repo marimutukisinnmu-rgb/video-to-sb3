@@ -145,8 +145,8 @@ def build_pen_main(argv: list[str]) -> int:
                         help="平均縮小率（既定: 2。480x360を240x180にする）")
     parser.add_argument("--every", type=_positive_int, default=1,
                         help="何フレームごとに1枚採用するか（既定: 1）")
-    parser.add_argument("--palette", choices=("bw", "three-tone", "ordered"),
-                        default="three-tone", help="Pen用の白黒/3階調/ディザ方式")
+    parser.add_argument("--palette", choices=("color16", "bw", "three-tone", "ordered"),
+                        default="color16", help="Pen用の自動16色カラー/白黒/3階調/ディザ方式")
     parser.add_argument("--threshold", type=int, default=128,
                         help="bwパレットの白黒しきい値（0〜255、既定: 128）")
     parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭に戻る")
@@ -238,8 +238,8 @@ def convert_pen_main(argv: list[str]) -> int:
                         help="Pen描画用の平均縮小率（既定: 2）")
     parser.add_argument("--every", type=_positive_int, default=1,
                         help="何フレームごとに1枚採用するか（既定: 1）")
-    parser.add_argument("--palette", choices=("bw", "three-tone", "ordered"),
-                        default="three-tone", help="Pen用パレット")
+    parser.add_argument("--palette", choices=("color16", "bw", "three-tone", "ordered"),
+                        default="color16", help="Pen用パレット")
     parser.add_argument("--threshold", type=int, default=128,
                         help="bwパレットのしきい値（0〜255、既定: 128）")
     parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭へ戻る")

@@ -32,6 +32,9 @@ DEFAULT_PROJECT_JSON_LIMIT = 5_000_000
 # 64 distinct symbols that remain unique under Scratch's case-insensitive
 # list-item comparison. Quotes, backslashes, and whitespace are excluded.
 BW_COMPACT_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&'()*+,-./:;<=>?@[]^_{|~"
+COLOR16_COUNT = 16
+COLOR16_ESCAPE = 63
+COLOR16_SKIP = 16
 
 
 class PenSB3Error(ValueError):
@@ -74,7 +77,7 @@ def _quantize_rgb(
         raise PenSB3Error("scaleは1以上の整数で指定してください。")
     if width < 1 or height < 1 or width % scale or height % scale:
         raise PenSB3Error("scaleは幅・高さを割り切れる正の整数にしてください。")
-    if palette not in {"bw", "three-tone", "ordered"}:
+    if palette not in {"color16", "bw", "three-tone", "ordered"}:
         raise PenSB3Error(f"未対応のPenパレットです: {palette}")
     if not 0 <= threshold <= 255:
         raise PenSB3Error("thresholdは0〜255で指定してください。")
@@ -198,6 +201,290 @@ def encode_pen_frame(
         raise PenSB3Error("RLE形式は幅999ピクセルまでです。")
     return _encode_palette_rows(rows, out_width)
 
+
+
+
+def _build_adaptive_color16_palette(
+    source: str | Path,
+    *,
+    scale: int,
+    sample_count: int = 16,
+) -> list[tuple[int, int, int]]:
+    """Build a deterministic 16-color median-cut palette from evenly spaced frames."""
+    histogram: dict[tuple[int, int, int], int] = {}
+    with VTSB3Reader(source) as reader:
+        header = reader.header
+        if header.width % scale or header.height % scale:
+            raise PenSB3Error("scaleはVTSB3の幅と高さを割り切れる値にしてください。")
+        out_width = header.width // scale
+        out_height = header.height // scale
+        sample_indices = {
+            round(i * (header.frame_count - 1) / max(1, sample_count - 1))
+            for i in range(min(sample_count, header.frame_count))
+        }
+        for frame_index, rgb in enumerate(reader.frames()):
+            if frame_index not in sample_indices:
+                continue
+            for y in range(0, out_height, 2):
+                for x in range(0, out_width, 2):
+                    total_r = total_g = total_b = 0
+                    for dy in range(scale):
+                        for dx in range(scale):
+                            offset = (((y * scale + dy) * header.width) + (x * scale + dx)) * 3
+                            total_r += rgb[offset]
+                            total_g += rgb[offset + 1]
+                            total_b += rgb[offset + 2]
+                    count = scale * scale
+                    color = (
+                        (total_r + count // 2) // count,
+                        (total_g + count // 2) // count,
+                        (total_b + count // 2) // count,
+                    )
+                    histogram[color] = histogram.get(color, 0) + 1
+
+    if not histogram:
+        raise PenSB3Error("カラー変換用のサンプル画素を取得できませんでした。")
+
+    # Weighted median cut. A box is a list of (RGB, population) pairs.
+    boxes: list[list[tuple[tuple[int, int, int], int]]] = [list(histogram.items())]
+    while len(boxes) < COLOR16_COUNT:
+        candidates: list[tuple[int, int, int]] = []
+        for index, box in enumerate(boxes):
+            if len(box) < 2:
+                continue
+            ranges = [
+                max(item[0][channel] for item in box)
+                - min(item[0][channel] for item in box)
+                for channel in range(3)
+            ]
+            population = sum(item[1] for item in box)
+            channel = max(range(3), key=lambda c: ranges[c])
+            score = ranges[channel] * max(1, population)
+            candidates.append((score, index, channel))
+        if not candidates:
+            break
+
+        _score, box_index, channel = max(candidates)
+        box = boxes.pop(box_index)
+        ordered = sorted(box, key=lambda item: item[0][channel])
+        half_population = max(1, sum(item[1] for item in ordered) // 2)
+        accumulated = 0
+        split_at = 1
+        for position, item in enumerate(ordered[:-1], start=1):
+            accumulated += item[1]
+            if accumulated >= half_population:
+                split_at = position
+                break
+        boxes.insert(box_index, ordered[split_at:])
+        boxes.insert(box_index, ordered[:split_at])
+
+    palette: list[tuple[int, int, int]] = []
+    for box in boxes:
+        population = sum(count for _color, count in box)
+        average = tuple(
+            (sum(color[channel] * count for color, count in box) + population // 2)
+            // population
+            for channel in range(3)
+        )
+        palette.append(average)
+    while len(palette) < COLOR16_COUNT:
+        palette.append(palette[-1])
+    return palette[:COLOR16_COUNT]
+
+
+def _build_color16_lookup(
+    palette: list[tuple[int, int, int]],
+) -> list[int]:
+    """Build a 16x16x16 RGB lookup table for fast palette mapping."""
+    if len(palette) != COLOR16_COUNT:
+        raise PenSB3Error(f"カラー16色パレットは{COLOR16_COUNT}色必要です。")
+    lookup: list[int] = []
+    for red_bin in range(16):
+        red = red_bin * 16 + 8
+        for green_bin in range(16):
+            green = green_bin * 16 + 8
+            for blue_bin in range(16):
+                blue = blue_bin * 16 + 8
+                best_index = min(
+                    range(COLOR16_COUNT),
+                    key=lambda index: (
+                        (red - palette[index][0]) ** 2
+                        + (green - palette[index][1]) ** 2
+                        + (blue - palette[index][2]) ** 2
+                    ),
+                )
+                lookup.append(best_index)
+    return lookup
+
+
+def _quantize_color16(
+    rgb: bytes,
+    width: int,
+    height: int,
+    *,
+    scale: int,
+    lookup: list[int],
+) -> tuple[Any, int, int]:
+    """Downsample RGB24 and map it to an adaptive 16-color palette."""
+    if width < 1 or height < 1 or width % scale or height % scale:
+        raise PenSB3Error("scaleは幅・高さを割り切れる正の整数にしてください。")
+    if len(rgb) != width * height * 3:
+        raise PenSB3Error("RGB24データサイズが不正です。")
+    if len(lookup) != 4096:
+        raise PenSB3Error("カラー16色の変換テーブルが不正です。")
+    out_width, out_height = width // scale, height // scale
+    np = _numpy()
+    if np is not None:
+        pixels = np.frombuffer(rgb, dtype=np.uint8).reshape(height, width, 3)
+        if scale > 1:
+            pixels = pixels.reshape(out_height, scale, out_width, scale, 3)
+            pixels = np.floor(
+                pixels.astype(np.float32).mean(axis=(1, 3)) + 0.5
+            ).astype(np.uint8)
+        indices = (
+            (pixels[:, :, 0].astype(np.uint16) >> 4) * 256
+            + (pixels[:, :, 1].astype(np.uint16) >> 4) * 16
+            + (pixels[:, :, 2].astype(np.uint16) >> 4)
+        )
+        return np.take(np.asarray(lookup, dtype=np.uint8), indices), out_width, out_height
+
+    result: list[list[int]] = []
+    for y in range(out_height):
+        row: list[int] = []
+        for x in range(out_width):
+            total_r = total_g = total_b = 0
+            for dy in range(scale):
+                for dx in range(scale):
+                    offset = (((y * scale + dy) * width) + (x * scale + dx)) * 3
+                    total_r += rgb[offset]
+                    total_g += rgb[offset + 1]
+                    total_b += rgb[offset + 2]
+            count = scale * scale
+            red = ((total_r + count // 2) // count) >> 4
+            green = ((total_g + count // 2) // count) >> 4
+            blue = ((total_b + count // 2) // count) >> 4
+            row.append(lookup[red * 256 + green * 16 + blue])
+        result.append(row)
+    return result, out_width, out_height
+
+
+def _encode_color16_rows(
+    rows: Any,
+    width: int,
+    *,
+    previous_rows: Any = None,
+) -> str:
+    """Encode 16 colors plus temporal skip using short tokens and run escapes."""
+    symbols = BW_COMPACT_ALPHABET
+    encoded: list[str] = []
+    for y, row in enumerate(rows):
+        values = row.tolist() if hasattr(row, "tolist") else row
+        previous = None if previous_rows is None else previous_rows[y]
+        previous_values = (
+            None if previous is None
+            else (previous.tolist() if hasattr(previous, "tolist") else previous)
+        )
+        x = 0
+        while x < width:
+            token = (
+                COLOR16_SKIP
+                if previous_values is not None and int(values[x]) == int(previous_values[x])
+                else int(values[x])
+            )
+            end = x + 1
+            while end < width:
+                next_token = (
+                    COLOR16_SKIP
+                    if previous_values is not None
+                    and int(values[end]) == int(previous_values[end])
+                    else int(values[end])
+                )
+                if next_token != token:
+                    break
+                end += 1
+            run_length = end - x
+            if run_length <= 2:
+                encoded.extend(symbols[token * 2 + offset] for offset in range(run_length))
+            else:
+                encoded.append(symbols[COLOR16_ESCAPE])
+                encoded.append(symbols[token])
+                if run_length <= 65:
+                    encoded.append(symbols[run_length - 3])
+                else:
+                    extra = run_length - 66
+                    encoded.extend((
+                        symbols[63],
+                        symbols[extra // 64],
+                        symbols[extra % 64],
+                    ))
+            x = end
+    return "".join(encoded)
+
+
+def _decode_color16_frame_record(
+    code: str,
+    width: int,
+    height: int,
+    previous_rows: list[list[int]] | None = None,
+) -> tuple[list[list[int]], bool]:
+    """Decode C016/E016 color records."""
+    is_keyframe = code.startswith("C016")
+    if not is_keyframe and not code.startswith("E016"):
+        raise PenSB3Error("カラー16色レコードのヘッダーがありません。")
+    if not is_keyframe and (
+        previous_rows is None or len(previous_rows) != height
+        or any(len(row) != width for row in previous_rows)
+    ):
+        raise PenSB3Error("カラー差分フレームを復元するには直前フレームが必要です。")
+
+    lookup = {char: index for index, char in enumerate(BW_COMPACT_ALPHABET)}
+    body = code[4:]
+    pos = 0
+
+    def read_symbol() -> int:
+        nonlocal pos
+        if pos >= len(body):
+            raise PenSB3Error("カラー16色レコードが途中で終わっています。")
+        char = body[pos]
+        pos += 1
+        try:
+            return lookup[char]
+        except KeyError as exc:
+            raise PenSB3Error(f"カラー16色レコードに不正な文字があります: {char!r}") from exc
+
+    decoded: list[list[int]] = []
+    for y in range(height):
+        pixels: list[int] = []
+        while len(pixels) < width:
+            symbol = read_symbol()
+            if symbol == COLOR16_ESCAPE:
+                token = read_symbol()
+                if token > COLOR16_SKIP:
+                    raise PenSB3Error("カラー16色レコードのトークンが不正です。")
+                length_code = read_symbol()
+                if length_code < 63:
+                    run_length = 3 + length_code
+                else:
+                    run_length = 66 + read_symbol() * 64 + read_symbol()
+            else:
+                token = symbol // 2
+                run_length = symbol % 2 + 1
+            if len(pixels) + run_length > width:
+                raise PenSB3Error(f"カラー16色レコードの行{y}でラン長が幅を超えています。")
+            if token == COLOR16_SKIP:
+                if is_keyframe or previous_rows is None:
+                    raise PenSB3Error("キーフレームに差分スキップトークンがあります。")
+                start = len(pixels)
+                pixels.extend(previous_rows[y][start:start + run_length])
+            elif token < COLOR16_COUNT:
+                pixels.extend([token] * run_length)
+            else:
+                raise PenSB3Error("カラー16色レコードに不正な色コードがあります。")
+        decoded.append(pixels)
+
+    if pos != len(body):
+        raise PenSB3Error("カラー16色レコードに余分なデータがあります。")
+    return decoded, is_keyframe
 
 
 def _encode_bw_compact_rows(rows: Any, width: int, height: int) -> str:
@@ -423,17 +710,42 @@ def encode_pen_frame_record(
     width: int,
     height: int,
     *,
-    palette: str = "three-tone",
+    palette: str = "color16",
     threshold: int = 128,
     scale: int = 1,
     previous_rows: Any = None,
     force_keyframe: bool = False,
+    color_palette: list[tuple[int, int, int]] | None = None,
+    color_lookup: list[int] | None = None,
 ) -> tuple[str, Any]:
-    """Encode a full or temporal-delta Pen frame, choosing the smaller RLE record.
+    """Encode a full or temporal-delta Pen frame using the selected compact codec.
 
-    Every item starts with a four-character F000/D000 header. Delta rows use
-    palette token 3 for spans copied unchanged from the previously selected frame.
+    color16 uses C016/E016 with an adaptive 16-color palette. The legacy
+    three-tone/ordered path uses F001/D001, and bw uses B001.
     """
+
+    if palette == "color16":
+        if color_palette is None:
+            raise PenSB3Error("color16には動画全体から作成した色パレットが必要です。")
+        if color_lookup is None:
+            color_lookup = _build_color16_lookup(color_palette)
+        rows, out_width, out_height = _quantize_color16(
+            rgb, width, height, scale=scale, lookup=color_lookup
+        )
+        if previous_rows is not None:
+            if len(previous_rows) != out_height or any(
+                len(previous_rows[y]) != out_width for y in range(out_height)
+            ):
+                raise PenSB3Error("差分元フレームのサイズが一致しません。")
+        full_body = _encode_color16_rows(rows, out_width)
+        if previous_rows is not None and not force_keyframe:
+            delta_body = _encode_color16_rows(
+                rows, out_width, previous_rows=previous_rows
+            )
+            if len(delta_body) < len(full_body):
+                return "E016" + delta_body, rows
+        return "C016" + full_body, rows
+
     rows, out_width, out_height = _quantize_rgb(
         rgb, width, height, palette=palette, threshold=threshold, scale=scale
     )
@@ -493,6 +805,8 @@ def decode_pen_frame_record(
     previous_rows: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], bool]:
     """Decode compact monochrome, F000/D000, and untagged legacy records."""
+    if code.startswith(("C016", "E016")):
+        return _decode_color16_frame_record(code, width, height, previous_rows)
     if code.startswith("B001"):
         return _decode_bw_compact_frame(code, width, height), True
     if code.startswith(("F001", "D001")):
@@ -1444,6 +1758,390 @@ def _build_compact_play_frame_procedure(
     return definition, arg_ids
 
 
+
+def _build_color16_play_frame_procedure(
+    graph: _Blocks,
+    variable_ids: dict[str, str],
+    alphabet_list_id: str,
+    color_palette_list_id: str,
+    *,
+    top_y: int,
+) -> tuple[str, list[str]]:
+    """Build a Scratch-native decoder for C016/E016 adaptive 16-color runs."""
+    definition, _prototype, arg_ids = _add_procedure_header(
+        graph, "draw frame width %s height %s pixel %s code %s",
+        ["width", "height", "pixel", "code"], warp=True, top_level=True,
+    )
+    graph.data[definition]["y"] = top_y
+
+    def set_var(parent: str, key: str, value: list[Any]) -> str:
+        return graph.add(
+            "data_setvariableto", parent=parent,
+            fields={"VARIABLE": [key, variable_ids[key]]},
+            inputs={"VALUE": value},
+        )
+
+    def change_var(parent: str, key: str, value: list[Any]) -> str:
+        return graph.add(
+            "data_changevariableby", parent=parent,
+            fields={"VARIABLE": [key, variable_ids[key]]},
+            inputs={"VALUE": value},
+        )
+
+    def variable(parent: str, key: str) -> str:
+        return _variable(graph, parent, key, variable_ids[key])
+
+    def add_expr(parent: str, left: str, right: int) -> str:
+        return graph.reporter(
+            "operator_add", parent,
+            inputs={"NUM1": _reporter_input(left), "NUM2": _num(right)},
+        )
+
+    def subtract_expr(parent: str, left: str, right: int) -> str:
+        return graph.reporter(
+            "operator_subtract", parent,
+            inputs={"NUM1": _reporter_input(left), "NUM2": _num(right)},
+        )
+
+    def multiply_expr(parent: str, left: str, right: int) -> str:
+        return graph.reporter(
+            "operator_multiply", parent,
+            inputs={"NUM1": _reporter_input(left), "NUM2": _num(right)},
+        )
+
+    def equals_expr(parent: str, left: str, right: int | str) -> str:
+        return graph.reporter(
+            "operator_equals", parent,
+            inputs={
+                "OPERAND1": _reporter_input(left),
+                "OPERAND2": _num(right, 10 if isinstance(right, str) else 4),
+            },
+        )
+
+    def alphabet_index(parent: str, char_index: str) -> str:
+        char = _letter_of(graph, parent, char_index)
+        item_number = graph.reporter(
+            "data_itemnumoflist", parent,
+            fields={"LIST": ["codec alphabet", alphabet_list_id]},
+            inputs={"ITEM": _reporter_input(char, 10, "")},
+        )
+        return graph.reporter(
+            "operator_subtract", parent,
+            inputs={"NUM1": _reporter_input(item_number), "NUM2": _num(1)},
+        )
+
+    clear_if = graph.add(
+        "control_if", parent=definition,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    code_for_mode = _arg(graph, clear_if, "code")
+    mode_char = graph.reporter(
+        "operator_letter_of", clear_if,
+        inputs={"STRING": _reporter_input(code_for_mode, 10, ""),
+                "LETTER": _num(1)},
+    )
+    is_keyframe = graph.reporter(
+        "operator_equals", clear_if,
+        inputs={"OPERAND1": _reporter_input(mode_char, 10, "C"),
+                "OPERAND2": _num("C", 10)},
+    )
+    graph.data[clear_if]["inputs"]["CONDITION"] = [2, is_keyframe]
+    clear = graph.add("pen_clear", parent=clear_if)
+    graph.substack(clear_if, "SUBSTACK", clear)
+    pen_size = graph.add(
+        "pen_setPenSizeTo", parent=clear_if,
+        inputs={"SIZE": _reporter_input(_arg(graph, clear_if, "pixel"), 4, "1")},
+    )
+
+    progress_set = set_var(pen_size, "encode progress", _num(5))
+    width_report = _arg(graph, progress_set, "width")
+    pixel_report = _arg(graph, progress_set, "pixel")
+    scaled_width = graph.reporter(
+        "operator_multiply", progress_set,
+        inputs={"NUM1": _reporter_input(width_report), "NUM2": _reporter_input(pixel_report)},
+    )
+    left_edge = graph.reporter(
+        "operator_divide", progress_set,
+        inputs={"NUM1": _reporter_input(scaled_width), "NUM2": _num(-2)},
+    )
+    half_pixel = graph.reporter(
+        "operator_divide", progress_set,
+        inputs={"NUM1": _reporter_input(_arg(graph, progress_set, "pixel")),
+                "NUM2": _num(2)},
+    )
+    left_x = graph.reporter(
+        "operator_add", progress_set,
+        inputs={"NUM1": _reporter_input(left_edge), "NUM2": _reporter_input(half_pixel)},
+    )
+    height_report = _arg(graph, progress_set, "height")
+    scaled_height = graph.reporter(
+        "operator_multiply", progress_set,
+        inputs={"NUM1": _reporter_input(height_report),
+                "NUM2": _reporter_input(_arg(graph, progress_set, "pixel"))},
+    )
+    top_edge = graph.reporter(
+        "operator_divide", progress_set,
+        inputs={"NUM1": _reporter_input(scaled_height), "NUM2": _num(2)},
+    )
+    top_half_pixel = graph.reporter(
+        "operator_divide", progress_set,
+        inputs={"NUM1": _reporter_input(_arg(graph, progress_set, "pixel")),
+                "NUM2": _num(2)},
+    )
+    top_y = graph.reporter(
+        "operator_subtract", progress_set,
+        inputs={"NUM1": _reporter_input(top_edge), "NUM2": _reporter_input(top_half_pixel)},
+    )
+    goto = graph.add(
+        "motion_gotoxy", parent=progress_set,
+        inputs={"X": _reporter_input(left_x), "Y": _reporter_input(top_y)},
+    )
+
+    row_loop = graph.add("control_repeat", parent=goto)
+    graph.data[row_loop]["inputs"]["TIMES"] = _reporter_input(
+        _arg(graph, row_loop, "height"), 6, "1"
+    )
+    row_progress_reset = set_var(row_loop, "row progress", _num(0))
+    row_repeat_until = graph.add("control_repeat_until", parent=row_progress_reset)
+    row_complete = graph.reporter(
+        "operator_equals", row_repeat_until,
+        inputs={
+            "OPERAND1": _reporter_input(variable(row_repeat_until, "row progress")),
+            "OPERAND2": _reporter_input(_arg(graph, row_repeat_until, "width")),
+        },
+    )
+    graph.data[row_repeat_until]["inputs"]["CONDITION"] = [2, row_complete]
+
+    token_index = alphabet_index(
+        row_repeat_until, variable(row_repeat_until, "encode progress")
+    )
+    token_code_set = set_var(
+        row_repeat_until, "token code", _reporter_input(token_index)
+    )
+    graph.substack(row_repeat_until, "SUBSTACK", token_code_set)
+
+    # A single alphabet symbol stores token*2 + (run_length-1) for lengths 1 or 2.
+    # Symbol 63 escapes to a token and a variable-length run length.
+    escape_if = graph.add(
+        "control_if_else", parent=token_code_set,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_escape = equals_expr(
+        escape_if, variable(escape_if, "token code"), COLOR16_ESCAPE
+    )
+    graph.data[escape_if]["inputs"]["CONDITION"] = [2, is_escape]
+
+    escape_token_index = add_expr(
+        escape_if, variable(escape_if, "encode progress"), 1
+    )
+    escape_token = alphabet_index(escape_if, escape_token_index)
+    escape_color_set = set_var(
+        escape_if, "token color", _reporter_input(escape_token)
+    )
+    escape_length_index = add_expr(
+        escape_color_set, variable(escape_color_set, "encode progress"), 2
+    )
+    escape_length_code = alphabet_index(escape_color_set, escape_length_index)
+    escape_code_set = set_var(
+        escape_color_set, "token code", _reporter_input(escape_length_code)
+    )
+
+    long_length_if = graph.add(
+        "control_if_else", parent=escape_code_set,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    long_marker = equals_expr(
+        long_length_if, variable(long_length_if, "token code"), 63
+    )
+    graph.data[long_length_if]["inputs"]["CONDITION"] = [2, long_marker]
+
+    short_length = graph.reporter(
+        "operator_add", long_length_if,
+        inputs={"NUM1": _num(3),
+                "NUM2": _reporter_input(variable(long_length_if, "token code"))},
+    )
+    short_length_set = set_var(
+        long_length_if, "run length", _reporter_input(short_length)
+    )
+    short_advance = change_var(
+        long_length_if, "encode progress", _num(3)
+    )
+    graph.chain(short_length_set, [short_advance])
+    graph.substack(long_length_if, "SUBSTACK2", short_length_set)
+
+    high_index = add_expr(
+        long_length_if, variable(long_length_if, "encode progress"), 3
+    )
+    high_value = alphabet_index(long_length_if, high_index)
+    low_index = add_expr(
+        long_length_if, variable(long_length_if, "encode progress"), 4
+    )
+    low_value = alphabet_index(long_length_if, low_index)
+    high_times_64 = multiply_expr(long_length_if, high_value, 64)
+    high_low = graph.reporter(
+        "operator_add", long_length_if,
+        inputs={"NUM1": _reporter_input(high_times_64),
+                "NUM2": _reporter_input(low_value)},
+    )
+    extended_length = graph.reporter(
+        "operator_add", long_length_if,
+        inputs={"NUM1": _num(66), "NUM2": _reporter_input(high_low)},
+    )
+    extended_length_set = set_var(
+        long_length_if, "run length", _reporter_input(extended_length)
+    )
+    extended_advance = change_var(
+        long_length_if, "encode progress", _num(5)
+    )
+    graph.chain(extended_length_set, [extended_advance])
+    graph.substack(long_length_if, "SUBSTACK", extended_length_set)
+    graph.chain(escape_color_set, [escape_code_set, long_length_if])
+
+    # Non-escaped symbols decode to one or two pixels.
+    direct_color_division = graph.reporter(
+        "operator_divide", escape_if,
+        inputs={"NUM1": _reporter_input(variable(escape_if, "token code")),
+                "NUM2": _num(2)},
+    )
+    direct_color = graph.reporter(
+        "operator_mathop", escape_if,
+        fields={"OPERATOR": ["floor", None]},
+        inputs={"NUM": _reporter_input(direct_color_division)},
+    )
+    direct_color_set = set_var(
+        escape_if, "token color", _reporter_input(direct_color)
+    )
+    direct_length_mod = graph.reporter(
+        "operator_mod", direct_color_set,
+        inputs={"NUM1": _reporter_input(variable(direct_color_set, "token code")),
+                "NUM2": _num(2)},
+    )
+    direct_length = graph.reporter(
+        "operator_add", direct_color_set,
+        inputs={"NUM1": _reporter_input(direct_length_mod), "NUM2": _num(1)},
+    )
+    direct_length_set = set_var(
+        direct_color_set, "run length", _reporter_input(direct_length)
+    )
+    direct_advance = change_var(
+        direct_length_set, "encode progress", _num(1)
+    )
+    graph.chain(direct_color_set, [direct_length_set, direct_advance])
+    graph.substack(escape_if, "SUBSTACK", escape_color_set)
+    graph.substack(escape_if, "SUBSTACK2", direct_color_set)
+
+    # Token 16 means "keep the pixels already on the Pen canvas".
+    draw_if = graph.add(
+        "control_if_else", parent=escape_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_skip = equals_expr(
+        draw_if, variable(draw_if, "token color"), COLOR16_SKIP
+    )
+    graph.data[draw_if]["inputs"]["CONDITION"] = [2, is_skip]
+
+    skip_up = graph.add("pen_penUp", parent=draw_if)
+    skip_distance = multiply_expr(
+        draw_if, variable(draw_if, "run length"), 1
+    )
+    skip_scaled = graph.reporter(
+        "operator_multiply", draw_if,
+        inputs={"NUM1": _reporter_input(skip_distance),
+                "NUM2": _reporter_input(_arg(graph, draw_if, "pixel"))},
+    )
+    skip_move = graph.add(
+        "motion_changexby", parent=skip_up,
+        inputs={"DX": _reporter_input(skip_scaled)},
+    )
+    graph.substack(draw_if, "SUBSTACK", skip_up)
+    graph.chain(skip_up, [skip_move])
+
+    palette_index = add_expr(
+        draw_if, variable(draw_if, "token color"), 1
+    )
+    palette_item = graph.reporter(
+        "data_itemoflist", draw_if,
+        fields={"LIST": ["color palette", color_palette_list_id]},
+        inputs={"INDEX": _reporter_input(palette_index)},
+    )
+    set_color = graph.add(
+        "pen_setPenColorToColor", parent=draw_if,
+        inputs={"COLOR": _reporter_input(palette_item, 9, "#000000")},
+    )
+    pen_down = graph.add("pen_penDown", parent=set_color)
+    run_minus_one = subtract_expr(
+        pen_down, variable(pen_down, "run length"), 1
+    )
+    drawn_distance = graph.reporter(
+        "operator_multiply", pen_down,
+        inputs={"NUM1": _reporter_input(run_minus_one),
+                "NUM2": _reporter_input(_arg(graph, pen_down, "pixel"))},
+    )
+    draw_move = graph.add(
+        "motion_changexby", parent=pen_down,
+        inputs={"DX": _reporter_input(drawn_distance)},
+    )
+    pen_up = graph.add("pen_penUp", parent=draw_move)
+    advance_x = graph.add(
+        "motion_changexby", parent=pen_up,
+        inputs={"DX": _reporter_input(_arg(graph, pen_up, "pixel"))},
+    )
+    graph.substack(draw_if, "SUBSTACK2", set_color)
+    graph.chain(set_color, [pen_down, draw_move, pen_up, advance_x])
+
+    row_progress_add = change_var(
+        draw_if, "row progress",
+        _reporter_input(variable(draw_if, "run length")),
+    )
+    graph.chain(token_code_set, [escape_if, draw_if, row_progress_add])
+
+    # Return to the left edge and advance one Pen pixel row.
+    reset_width = _arg(graph, row_repeat_until, "width")
+    reset_pixel = _arg(graph, row_repeat_until, "pixel")
+    reset_scaled_width = graph.reporter(
+        "operator_multiply", row_repeat_until,
+        inputs={"NUM1": _reporter_input(reset_width),
+                "NUM2": _reporter_input(reset_pixel)},
+    )
+    reset_left_edge = graph.reporter(
+        "operator_divide", row_repeat_until,
+        inputs={"NUM1": _reporter_input(reset_scaled_width), "NUM2": _num(-2)},
+    )
+    reset_half_pixel = graph.reporter(
+        "operator_divide", row_repeat_until,
+        inputs={"NUM1": _reporter_input(_arg(graph, row_repeat_until, "pixel")),
+                "NUM2": _num(2)},
+    )
+    reset_left_x = graph.reporter(
+        "operator_add", row_repeat_until,
+        inputs={"NUM1": _reporter_input(reset_left_edge),
+                "NUM2": _reporter_input(reset_half_pixel)},
+    )
+    reset_x = graph.add(
+        "motion_setx", parent=row_repeat_until,
+        inputs={"X": _reporter_input(reset_left_x)},
+    )
+    negative_y = graph.reporter(
+        "operator_multiply", row_repeat_until,
+        inputs={"NUM1": _reporter_input(_arg(graph, row_repeat_until, "pixel")),
+                "NUM2": _num(-1)},
+    )
+    move_down = graph.add(
+        "motion_changeyby", parent=reset_x,
+        inputs={"DY": _reporter_input(negative_y)},
+    )
+    graph.chain(row_repeat_until, [reset_x, move_down])
+
+    graph.substack(row_loop, "SUBSTACK", row_progress_reset)
+    graph.chain(row_progress_reset, [row_repeat_until])
+    graph.chain(goto, [row_loop])
+    graph.chain(progress_set, [goto])
+    graph.chain(pen_size, [progress_set])
+    graph.chain(clear_if, [pen_size])
+    graph.chain(definition, [clear_if])
+    return definition, arg_ids
+
+
 def _build_bw_compact_play_frame_procedure(
     graph: _Blocks,
     variable_ids: dict[str, str],
@@ -2001,12 +2699,28 @@ def _make_project(
     loop: bool,
     bw_compact: bool = False,
     compact_codec: bool = False,
+    color_palette: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     graph = _Blocks()
     variable_ids = {"frame": _uid()}
     list_id = _uid()
     lists = {list_id: ["video data", video_data]}
-    if compact_codec:
+    if color_palette is not None:
+        variable_ids.update({
+            "encode progress": _uid(),
+            "row progress": _uid(),
+            "token code": _uid(),
+            "token color": _uid(),
+            "run length": _uid(),
+        })
+        alphabet_list_id = _uid()
+        palette_list_id = _uid()
+        lists[alphabet_list_id] = ["codec alphabet", list(BW_COMPACT_ALPHABET)]
+        lists[palette_list_id] = ["color palette", color_palette]
+        draw_definition, draw_arg_ids = _build_color16_play_frame_procedure(
+            graph, variable_ids, alphabet_list_id, palette_list_id, top_y=30
+        )
+    elif compact_codec:
         variable_ids.update({
             "encode progress": _uid(),
             "row progress": _uid(),
@@ -2073,7 +2787,15 @@ def _make_project(
     stage["variables"] = {
         variable_ids["frame"]: ["frame", 1],
     }
-    if compact_codec:
+    if color_palette is not None:
+        stage["variables"].update({
+            variable_ids["encode progress"]: ["encode progress", 5],
+            variable_ids["row progress"]: ["row progress", 0],
+            variable_ids["token code"]: ["token code", 0],
+            variable_ids["token color"]: ["token color", 0],
+            variable_ids["run length"]: ["run length", 1],
+        })
+    elif compact_codec:
         stage["variables"].update({
             variable_ids["encode progress"]: ["encode progress", 5],
             variable_ids["row progress"]: ["row progress", 0],
@@ -2155,6 +2877,15 @@ def _validate_project(project: dict[str, Any], frame_count: int) -> None:
     alphabet_entry = next(
         (entry for entry in list_entries if entry[0] == "codec alphabet"), None
     )
+    color_palette_entry = next(
+        (entry for entry in list_entries if entry[0] == "color palette"), None
+    )
+    if color_palette_entry is not None:
+        if len(color_palette_entry[1]) != COLOR16_COUNT or any(
+            not isinstance(color, str) or len(color) != 7 or not color.startswith("#")
+            for color in color_palette_entry[1]
+        ):
+            raise PenSB3Error("カラー16色パレットの内容が不正です。")
     if alphabet_entry is not None:
         if alphabet_entry[1] != list(BW_COMPACT_ALPHABET):
             raise PenSB3Error("白黒コンパクトRLEの文字表が一致しません。")
@@ -2173,6 +2904,8 @@ def _validate_project(project: dict[str, Any], frame_count: int) -> None:
             "data_itemnumoflist", "operator_mathop", "operator_mod",
             "operator_add", "operator_multiply", "operator_divide",
         })
+    if color_palette_entry is not None:
+        required.add("data_itemoflist")
     missing = required - opcodes
     if missing:
         raise PenSB3Error(f"SB3に必要なScratchブロックがありません: {sorted(missing)}")
@@ -2191,7 +2924,7 @@ def build_pen_sb3(
     input_path: str | Path,
     output_path: str | Path,
     *,
-    palette: str = "three-tone",
+    palette: str = "color16",
     threshold: int = 128,
     scale: int = 2,
     every: int = 1,
@@ -2203,7 +2936,8 @@ def build_pen_sb3(
 ) -> PenSB3Result:
     """Build an SB3 that uses only the official Scratch Pen extension.
 
-    VTSB3 is decoded offline to compact row-wise RLE strings. At runtime, the
+    VTSB3 is decoded offline to compact row-wise color runs. The default color16
+    mode samples the video to build an adaptive 16-color palette. At runtime, the
     Scratch project draws those spans with native Pen and motion blocks; no JS
     extension, WebGL, Canvas, PenSkin internals, or per-frame costumes are used.
     The default scale=2 reduces 480x360 input to 240x180 and draws each sample
@@ -2239,6 +2973,19 @@ def build_pen_sb3(
     temporary = Path(temp_name)
 
     try:
+        color_palette_rgb: list[tuple[int, int, int]] | None = None
+        color_lookup: list[int] | None = None
+        color_palette_hex: list[str] | None = None
+        if palette == "color16":
+            color_palette_rgb = _build_adaptive_color16_palette(
+                source, scale=scale
+            )
+            color_lookup = _build_color16_lookup(color_palette_rgb)
+            color_palette_hex = [
+                f"#{red:02x}{green:02x}{blue:02x}"
+                for red, green, blue in color_palette_rgb
+            ]
+
         with VTSB3Reader(source) as reader:
             header = reader.header
             if header.width % scale or header.height % scale:
@@ -2272,6 +3019,8 @@ def build_pen_sb3(
                     palette=palette, threshold=threshold, scale=scale,
                     previous_rows=previous_palette_rows,
                     force_keyframe=(len(video_data) % header.keyframe_interval == 0),
+                    color_palette=color_palette_rgb,
+                    color_lookup=color_lookup,
                 )
                 video_data.append(code)
                 previous_palette_rows = current_palette_rows
@@ -2305,6 +3054,7 @@ def build_pen_sb3(
                 loop=loop,
                 bw_compact=(palette == "bw"),
                 compact_codec=True,
+                color_palette=color_palette_hex,
             )
             _validate_project(project, selected_count)
 
