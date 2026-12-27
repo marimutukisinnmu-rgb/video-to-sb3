@@ -21,6 +21,28 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _add_project_json_limit_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--size", type=_positive_int, metavar="BYTES",
+        help="project.jsonのサイズ上限をバイト単位で指定（既定: 5,000,000）",
+    )
+    parser.add_argument("--max-project-json-mib", type=_positive_int,
+                        help="project.jsonのサイズ上限（MiB。--sizeとは併用不可）")
+    parser.add_argument("--no-project-json-limit", action="store_true",
+                        help="project.jsonの上限を解除する（Scratchオフライン版向け。--sizeとは併用不可）")
+
+
+def _resolve_project_json_limit(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int | None:
+    if args.size is not None:
+        if args.max_project_json_mib is not None or args.no_project_json_limit:
+            parser.error("--sizeは--max-project-json-mib / --no-project-json-limitと併用できません。")
+        return args.size
+    if args.no_project_json_limit:
+        return None
+    if args.max_project_json_mib is not None:
+        return args.max_project_json_mib * 1024 * 1024
+    return DEFAULT_PROJECT_JSON_LIMIT
+
 def _fps_value(value: str) -> Fraction:
     try:
         fps = Fraction(value)
@@ -131,10 +153,7 @@ def build_pen_main(argv: list[str]) -> int:
     parser.add_argument("--overwrite", action="store_true", help="既存の出力を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
                         help="SB3全体のサイズ上限（MiB）")
-    parser.add_argument("--max-project-json-mib", type=_positive_int,
-                        help="project.jsonのサイズ上限（MiB。既定はScratch Webの5,000,000 bytes）")
-    parser.add_argument("--no-project-json-limit", action="store_true",
-                        help="project.jsonの上限を解除する（Scratchオフライン版向け）")
+    _add_project_json_limit_arguments(parser)
     args = parser.parse_args(argv)
 
     if not 0 <= args.threshold <= 255:
@@ -142,12 +161,7 @@ def build_pen_main(argv: list[str]) -> int:
 
     output = args.output.expanduser().resolve()
     max_size = args.max_size_mib * 1024 * 1024 if args.max_size_mib else None
-    project_limit = (
-        None if args.no_project_json_limit
-        else args.max_project_json_mib * 1024 * 1024
-        if args.max_project_json_mib is not None
-        else DEFAULT_PROJECT_JSON_LIMIT
-    )
+    project_limit = _resolve_project_json_limit(parser, args)
     last_printed = -1
 
     def progress(decoded: int, total: int, encoded_bytes: int) -> None:
@@ -232,22 +246,14 @@ def convert_pen_main(argv: list[str]) -> int:
     parser.add_argument("--overwrite", action="store_true", help="既存の出力SB3を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
                         help="出力SB3全体のサイズ上限（MiB）")
-    parser.add_argument("--max-project-json-mib", type=_positive_int,
-                        help="project.jsonのサイズ上限（MiB。既定は5,000,000 bytes）")
-    parser.add_argument("--no-project-json-limit", action="store_true",
-                        help="project.jsonの上限を解除する（Scratchオフライン版向け）")
+    _add_project_json_limit_arguments(parser)
     args = parser.parse_args(argv)
 
     if not 0 <= args.threshold <= 255:
         parser.error("--thresholdは0〜255で指定してください。")
 
     max_size = args.max_size_mib * 1024 * 1024 if args.max_size_mib else None
-    project_limit = (
-        None if args.no_project_json_limit
-        else args.max_project_json_mib * 1024 * 1024
-        if args.max_project_json_mib is not None
-        else DEFAULT_PROJECT_JSON_LIMIT
-    )
+    project_limit = _resolve_project_json_limit(parser, args)
 
     last_conversion_report = -1
     pen_started = False

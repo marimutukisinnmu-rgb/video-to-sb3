@@ -43,7 +43,12 @@ py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3
 
 ```powershell
 py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --scale 3
+
+# project.json上限を5,100,000 bytesに変更して再試行
+py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --scale 2 --every 1 --size 5100000
 ```
+
+`--size` はproject.jsonの生成上限をバイト単位で変更します。これはツール側の検査上限であり、5,000,000 bytesを超えるファイルがScratch Web版で受け入れられることを保証しません。Scratch Web版向けには既定値を維持してください。オフライン環境で上限を解除する場合は `--no-project-json-limit` を使います。
 
 保存済みVTSB3を明示的に作り直す場合は `--rebuild-vtsb3` を指定します。入力MP4が変更された場合や、幅・高さ・FPS・fit・キーフレーム間隔・圧縮レベルを変更した場合もキャッシュは自動的に無効になります。
 
@@ -96,7 +101,8 @@ Pen用データはパレット変換・縮小後のフレームを比較し、�
 | `--palette` | three-tone | `bw`、`three-tone`、`ordered` |
 | `--threshold` | 128 | `bw` の白黒しきい値（0〜255） |
 | `--loop` | off | 最後まで再生したら先頭へ戻る |
-| `--max-project-json-mib` | 未指定 | project.jsonのサイズ上限。未指定なら5,000,000 bytes |
+| `--size` | 5,000,000 | project.jsonのサイズ上限をバイト単位で指定 |
+| `--max-project-json-mib` | 未指定 | project.jsonのサイズ上限をMiB単位で指定（旧オプション） |
 | `--no-project-json-limit` | off | project.json上限を解除（オフライン版向け） |
 
 例:
