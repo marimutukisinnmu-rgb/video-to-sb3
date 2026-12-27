@@ -216,10 +216,8 @@ def convert_pen_main(argv: list[str]) -> int:
                         metavar="0-9", help="VTSB3のzlib圧縮レベル（既定: 1）")
     parser.add_argument("--ffmpeg", help="FFmpeg実行ファイルのパス")
     parser.add_argument("--ffprobe", help="FFprobe実行ファイルのパス")
-    parser.add_argument("--work-dir", "--temp-dir", dest="work_dir", type=Path,
-                        help="再開用ファイルとVTSB3を保存するフォルダー（既定: 出力名.sb3.work）")
-    parser.add_argument("--rebuild-vtsb3", action="store_true",
-                        help="保存済みVTSB3を使わず、MP4から作り直す")
+    parser.add_argument("--temp-dir", type=Path,
+                        help="一時VTSB3を置くフォルダー（既定: OSの一時フォルダー）")
     parser.add_argument("--scale", type=_positive_int, default=2,
                         help="Pen描画用の平均縮小率（既定: 2）")
     parser.add_argument("--every", type=_positive_int, default=1,
@@ -276,7 +274,7 @@ def convert_pen_main(argv: list[str]) -> int:
             )
 
     try:
-        print("MP4 -> 保存VTSB3 -> SB3 を一括生成します。", file=sys.stderr)
+        print("MP4 -> 一時VTSB3 -> SB3 を一括生成します。", file=sys.stderr)
         result = convert_video_to_pen_sb3(
             args.input,
             args.output,
@@ -296,22 +294,16 @@ def convert_pen_main(argv: list[str]) -> int:
             max_project_json_bytes=project_limit,
             ffmpeg_path=args.ffmpeg,
             ffprobe_path=args.ffprobe,
-            work_dir=args.work_dir,
-            rebuild_vtsb3=args.rebuild_vtsb3,
+            temp_dir=args.temp_dir,
             conversion_progress_callback=conversion_progress,
             pen_progress_callback=pen_progress,
-            status_callback=lambda message: print(f"\n{message}", file=sys.stderr, flush=True),
         )
         pen = result.pen
         print("\n生成完了")
         print(f"SB3: {pen.output_path}")
         print(f"SB3サイズ: {pen.output_bytes:,} bytes ({pen.output_bytes / 1048576:.2f} MiB)")
         print(f"project.json: {pen.project_json_bytes:,} bytes")
-        cache_action = "再利用" if result.reused_vtsb3 else "新規生成"
-        print(f"VTSB3: {result.vtsb3_path}（{cache_action}、{result.vtsb3_size_bytes:,} bytes）")
-        print(f"再開情報: {result.work_dir}")
-        print(f"入力記録: {result.work_dir / 'input.txt'}")
-        print(f"出力記録: {result.work_dir / 'output.txt'}")
+        print(f"一時VTSB3サイズ: {result.vtsb3_size_bytes:,} bytes（処理後に自動削除）")
         print(f"フレーム数: {result.frame_count:,}")
         print(f"再生時間: {result.duration_seconds:.3f} 秒")
         print(f"Pen描画解像度: {pen.width} x {pen.height}")

@@ -2,7 +2,7 @@ name: Python and player tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/one-command-mp4-to-pen-sb3]
   pull_request:
   workflow_dispatch:
 
