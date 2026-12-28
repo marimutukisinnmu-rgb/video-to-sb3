@@ -1,0 +1,374 @@
+"""Build the Pen-only SB3 for the size-guaranteed ``fit`` codec."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+import zipfile
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+from . import pen_sb3 as base
+from .container import VTSB3Reader
+
+# Per-frame character cap: bounds Scratch's drawing work on scene changes.
+MAX_FRAME_CHARS = 3000
+
+_BINARY = {
+    "+": ("operator_add", "NUM1", "NUM2"), "-": ("operator_subtract", "NUM1", "NUM2"),
+    "*": ("operator_multiply", "NUM1", "NUM2"), "/": ("operator_divide", "NUM1", "NUM2"),
+    "mod": ("operator_mod", "NUM1", "NUM2"), "<": ("operator_lt", "OPERAND1", "OPERAND2"),
+    ">": ("operator_gt", "OPERAND1", "OPERAND2"), "=": ("operator_equals", "OPERAND1", "OPERAND2"),
+    "or": ("operator_or", "OPERAND1", "OPERAND2"),
+}
+_BOOLEAN = {"<", ">", "=", "or"}
+
+
+class _Script:
+    """Tiny compiler from nested tuples to Scratch blocks."""
+
+    def __init__(self, variables: dict[str, str], lists: dict[str, str]) -> None:
+        self.graph = base._Blocks()
+        self.variables = variables
+        self.lists = lists
+        self.procs: dict[str, list[str]] = {}
+
+    def value(self, expr: Any, parent: str, shadow: list[Any] | None = None) -> list[Any]:
+        shadow = shadow or [10, ""]
+        if not isinstance(expr, tuple):
+            return [1, [10, str(expr)]]
+        block = self.expression(expr, parent)
+        if expr[0] in _BOOLEAN:
+            return [2, block]
+        return [3, block, shadow]
+
+    def expression(self, expr: tuple, parent: str) -> str:
+        g, kind = self.graph, expr[0]
+        if kind == "var":
+            return base._variable(g, parent, expr[1], self.variables[expr[1]])
+        if kind == "arg":
+            return base._arg(g, parent, expr[1])
+        if kind == "timer":
+            return g.add("sensing_timer", parent=parent)
+        if kind in _BINARY:
+            opcode, left, right = _BINARY[kind]
+            block = g.add(opcode, parent=parent)
+            g.data[block]["inputs"] = {left: self.value(expr[1], block), right: self.value(expr[2], block)}
+        elif kind in ("floor", "ceiling"):
+            block = g.add("operator_mathop", parent=parent, fields={"OPERATOR": [kind, None]})
+            g.data[block]["inputs"] = {"NUM": self.value(expr[1], block)}
+        elif kind in ("item", "itemnum"):
+            opcode, name = ("data_itemoflist", "INDEX") if kind == "item" else ("data_itemnumoflist", "ITEM")
+            block = g.add(opcode, parent=parent, fields={"LIST": [expr[1], self.lists[expr[1]]]})
+            g.data[block]["inputs"] = {name: self.value(expr[2], block)}
+        elif kind == "letter":
+            block = g.add("operator_letter_of", parent=parent)
+            g.data[block]["inputs"] = {"LETTER": self.value(expr[1], block), "STRING": self.value(expr[2], block)}
+        elif kind == "length":
+            block = g.add("operator_length", parent=parent)
+            g.data[block]["inputs"] = {"STRING": self.value(expr[1], block)}
+        else:
+            raise base.PenSB3Error(f"未知の式です: {kind}")
+        return block
+
+    def body(self, statements: list[tuple], parent: str) -> list[str]:
+        ids: list[str] = []
+        for statement in statements:
+            ids.append(self.statement(statement, ids[-1] if ids else parent))
+        for first, second in zip(ids, ids[1:]):
+            self.graph.connect(first, second)
+        return ids
+
+    def substack(self, block: str, name: str, statements: list[tuple]) -> None:
+        ids = self.body(statements, block)
+        self.graph.substack(block, name, ids[0])
+
+    def statement(self, s: tuple, parent: str) -> str:
+        g, kind = self.graph, s[0]
+        if kind in ("set", "change"):
+            opcode = "data_setvariableto" if kind == "set" else "data_changevariableby"
+            block = g.add(opcode, parent=parent, fields={"VARIABLE": [s[1], self.variables[s[1]]]})
+            g.data[block]["inputs"] = {"VALUE": self.value(s[2], block)}
+        elif kind in ("if", "until"):
+            block = g.add("control_if" if kind == "if" else "control_repeat_until", parent=parent)
+            g.data[block]["inputs"] = {"CONDITION": self.value(s[1], block)}
+            self.substack(block, "SUBSTACK", s[2])
+        elif kind == "ifelse":
+            block = g.add("control_if_else", parent=parent)
+            g.data[block]["inputs"] = {"CONDITION": self.value(s[1], block)}
+            self.substack(block, "SUBSTACK", s[2])
+            self.substack(block, "SUBSTACK2", s[3])
+        elif kind == "repeat":
+            block = g.add("control_repeat", parent=parent)
+            g.data[block]["inputs"] = {"TIMES": self.value(s[1], block)}
+            self.substack(block, "SUBSTACK", s[2])
+        elif kind == "forever":
+            block = g.add("control_forever", parent=parent)
+            self.substack(block, "SUBSTACK", s[1])
+        elif kind == "call":
+            proccode, arg_ids = s[1], self.procs[s[1]]
+            block = g.add("procedures_call", parent=parent, mutation=base._call_mutation(proccode, arg_ids))
+            g.data[block]["inputs"] = {i: self.value(a, block) for i, a in zip(arg_ids, s[2:])}
+        else:
+            opcode, names = {
+                "clear": ("pen_clear", ()), "up": ("pen_penUp", ()), "down": ("pen_penDown", ()),
+                "size": ("pen_setPenSizeTo", ("SIZE",)), "color": ("pen_setPenColorToColor", ("COLOR",)),
+                "goto": ("motion_gotoxy", ("X", "Y")), "setx": ("motion_setx", ("X",)),
+                "wait": ("control_wait", ("DURATION",)),
+            }[kind]
+            block = g.add(opcode, parent=parent)
+            g.data[block]["inputs"] = {
+                n: self.value(a, block, [9, "#000000"] if n == "COLOR" else None)
+                for n, a in zip(names, s[1:])
+            }
+        return block
+
+    def define(self, proccode: str, arg_names: list[str]) -> str:
+        definition, _prototype, arg_ids = base._add_procedure_header(
+            self.graph, proccode, arg_names, warp=True, top_level=True
+        )
+        self.procs[proccode] = arg_ids
+        return definition
+
+    def fill_definition(self, definition: str, statements: list[tuple]) -> None:
+        ids = self.body(statements, definition)
+        self.graph.data[definition]["next"] = ids[0]
+
+
+def _player_blocks(script: _Script, frame_count: int, fps: Fraction, loop: bool) -> None:
+    v = lambda name: ("var", name)
+    a = lambda name: ("arg", name)
+    add = lambda x, y: ("+", x, y)
+    sub = lambda x, y: ("-", x, y)
+    half = lambda x: ("floor", ("/", x, 2))
+    read = ("-", ("itemnum", "codec alphabet", ("letter", v("ptr"), v("code"))), 1)
+
+    render = script.define("render", [])
+    node = script.define("node %s %s %s %s", ["x", "y", "w", "h"])
+    split = script.define("split %s %s %s %s %s", ["x", "y", "w", "h", "m"])
+    fill = script.define("fill %s %s %s %s", ["x", "y", "w", "h"])
+
+    script.fill_definition(render, [
+        ("until", (">", v("frame"), v("target")), [
+            ("set", "code", ("item", "video data", v("frame"))),
+            ("set", "ptr", 1),
+            ("set", "root", 0),
+            ("until", (">", v("ptr"), ("length", v("code"))), [
+                ("set", "token", read),
+                ("ifelse", (">", v("token"), 46), [
+                    ("change", "root", sub(v("token"), 46)),
+                    ("change", "ptr", 1),
+                ], [
+                    ("call", "node %s %s %s %s",
+                     ("*", ("mod", v("root"), 12), 40), ("*", ("floor", ("/", v("root"), 12)), 40), 40, 40),
+                    ("change", "root", 1),
+                ]),
+            ]),
+            ("change", "frame", 1),
+        ]),
+    ])
+
+    script.fill_definition(node, [
+        ("set", "token", read),
+        ("change", "ptr", 1),
+        ("ifelse", ("<", v("token"), 32), [
+            ("set", "pen color", ("item", "color palette", add(v("token"), 1))),
+            ("call", "fill %s %s %s %s", a("x"), a("y"), a("w"), a("h")),
+        ], [
+            ("call", "split %s %s %s %s %s", a("x"), a("y"), a("w"), a("h"), sub(v("token"), 31)),
+        ]),
+    ])
+
+    x, y, w, h, m = a("x"), a("y"), a("w"), a("h"), a("m")
+    children = [
+        (x, y, half(a("w")), half(a("h"))),
+        (add(a("x"), half(a("w"))), a("y"), sub(a("w"), half(a("w"))), half(a("h"))),
+        (a("x"), add(a("y"), half(a("h"))), half(a("w")), sub(a("h"), half(a("h")))),
+        (add(a("x"), half(a("w"))), add(a("y"), half(a("h"))),
+         sub(a("w"), half(a("w"))), sub(a("h"), half(a("h")))),
+    ]
+    script.fill_definition(split, [
+        ("if", ("=", ("mod", ("floor", ("/", a("m"), bit)), 2), 1), [("call", "node %s %s %s %s", *child)])
+        for bit, child in zip((1, 2, 4, 8), children)
+    ])
+
+    # Lines of diameter p, inset by p/4 so the round caps barely leave the box.
+    # Scratch shifts diameter 1 and 3 by half a pixel; "shift" cancels that.
+    px = lambda offset: sub(sub(add(a("x"), offset), 240), v("shift"))
+    script.fill_definition(fill, [
+        ("ifelse", (">", a("h"), 4), [("set", "p", 4)], [("set", "p", a("h"))]),
+        ("ifelse", ("or", ("=", v("p"), 1), ("=", v("p"), 3)),
+         [("set", "shift", 0.5)], [("set", "shift", 0)]),
+        ("size", v("p")),
+        ("color", v("pen color")),
+        ("set", "row", 0),
+        ("repeat", ("ceiling", ("/", a("h"), v("p"))), [
+            ("set", "top", add(a("y"), v("row"))),
+            ("if", (">", v("top"), sub(add(a("y"), a("h")), v("p"))),
+             [("set", "top", sub(add(a("y"), a("h")), v("p")))]),
+            ("up",),
+            ("goto", px(("/", v("p"), 4)),
+             sub(sub(sub(180, v("top")), ("/", v("p"), 2)), v("shift"))),
+            ("down",),
+            ("setx", px(sub(a("w"), ("/", v("p"), 4)))),
+            ("up",),
+            ("change", "row", v("p")),
+        ]),
+    ])
+
+    playback = [
+        ("clear",),
+        ("set", "frame", 1),
+        ("set", "start time", ("timer",)),
+        ("until", (">", v("frame"), frame_count), [
+            ("set", "target", add(("floor", ("*", sub(("timer",), v("start time")), float(fps))), 1)),
+            ("if", (">", v("target"), frame_count), [("set", "target", frame_count)]),
+            ("call", "render"),
+        ]),
+        ("wait", float(1 / fps)),
+    ]
+    event = script.graph.add("event_whenflagclicked", top_level=True)
+    ids = script.body([("forever", playback)] if loop else playback, event)
+    script.graph.data[event]["next"] = ids[0]
+
+
+def make_fit_project(
+    video_data: list[str], palette: list[int], fps: Fraction, loop: bool
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    names = ["frame", "target", "start time", "code", "ptr", "root", "token",
+             "pen color", "p", "shift", "row", "top"]
+    variables = {name: base._uid() for name in names}
+    contents = {
+        "video data": video_data,
+        "codec alphabet": list(base.BW_COMPACT_ALPHABET),
+        "color palette": palette,
+    }
+    lists = {name: base._uid() for name in contents}
+    script = _Script(variables, lists)
+    _player_blocks(script, len(video_data), fps, loop)
+    base._repair_parent_links(script.graph.data)
+    base._validate_block_graph(script.graph.data)
+
+    # Reuse the stage/sprite skeleton of the existing player.
+    project, assets = base._make_project(
+        [""], width=480, height=360, pixel_size=1, fps=fps, loop=False,
+    )
+    stage, sprite = project["targets"]
+    stage["variables"] = {variables[n]: [n, 0] for n in names}
+    stage["lists"] = {lists[n]: [n, contents[n]] for n in contents}
+    sprite["blocks"] = script.graph.data
+    return project, assets
+
+
+def _dump(project: dict[str, Any]) -> bytes:
+    return json.dumps(project, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def build_fit_sb3(
+    input_path: str | Path,
+    output_path: str | Path,
+    *,
+    scale: int = 1,
+    every: int = 1,
+    loop: bool = False,
+    overwrite: bool = False,
+    max_size_bytes: int | None = None,
+    max_project_json_bytes: int | None = base.DEFAULT_PROJECT_JSON_LIMIT,
+    progress_callback: base.ProgressCallback | None = None,
+) -> base.PenSB3Result:
+    """Encode every frame within an equal share of the project.json budget."""
+    try:
+        import numpy as np
+        from . import fit_codec
+    except ImportError as exc:
+        raise base.PenSB3Error("fitモードにはNumPyが必要です: py -m pip install numpy") from exc
+
+    source = Path(input_path).expanduser().resolve()
+    output = Path(output_path).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"入力VTSB3ファイルがありません: {source}")
+    if source == output:
+        raise base.PenSB3Error("入力ファイルと出力ファイルに同じパスは指定できません。")
+    if output.exists() and not overwrite:
+        raise FileExistsError(f"出力ファイルがすでに存在します: {output}")
+    if scale != 1:
+        raise base.PenSB3Error("fitモードは--scale 1専用です(画質は容量に合わせて自動調整します)。")
+    if every < 1:
+        raise base.PenSB3Error("everyは1以上の整数で指定してください。")
+
+    # First pass: collect pixels for the 32-color palette.
+    with VTSB3Reader(source) as reader:
+        header = reader.header
+        if (header.width, header.height) != (480, 360):
+            raise base.PenSB3Error("fitモードの入力は480x360のVTSB3にしてください。")
+        if header.fps / every > 30:
+            raise base.PenSB3Error("入力FPS/everyは30以下にしてください。")
+        fps = header.fps / every
+        count = (header.frame_count + every - 1) // every
+        step = max(1, count // 48) * every
+        samples = [
+            np.frombuffer(rgb, dtype=np.uint8).reshape(360, 480, 3)[2::6, 2::6].reshape(-1, 3).copy()
+            for index, rgb in enumerate(reader.frames()) if index % step == 0
+        ]
+    if count < 1:
+        raise base.PenSB3Error("フレームがありません。")
+    palette = fit_codec.build_palette(np.concatenate(samples))
+    numbers = [(int(r) << 16) | (int(g) << 8) | int(b) for r, g, b in palette]
+
+    # Size of everything except frame characters. The alphabet needs no JSON
+    # escaping, so each encoded character costs exactly one byte afterwards.
+    fixed = len(_dump(make_fit_project([""] * count, numbers, fps, loop)[0]))
+    if max_project_json_bytes is None:
+        available = MAX_FRAME_CHARS * count
+    else:
+        available = max_project_json_bytes - fixed - 64
+    if available < count * 8:
+        raise base.PenSB3Error("フレーム数に対してproject.jsonの上限が小さすぎます。")
+    first = min(MAX_FRAME_CHARS, available // 10)
+    share = (available - first) / count
+    credit = float(first)
+
+    encoder = fit_codec.FitEncoder(palette)
+    video_data: list[str] = []
+    used = 0
+    with VTSB3Reader(source) as reader:
+        for index, rgb in enumerate(reader.frames()):
+            if index % every:
+                continue
+            credit += share
+            code = encoder.encode(rgb, min(MAX_FRAME_CHARS, int(credit)))
+            credit -= len(code)
+            used += len(code)
+            video_data.append(code)
+            if progress_callback is not None and (len(video_data) % 30 == 0 or len(video_data) == count):
+                progress_callback(index + 1, reader.header.frame_count, used)
+    if len(video_data) != count:
+        raise base.PenSB3Error("選択フレーム数が一致しません。")
+
+    project, assets = make_fit_project(video_data, numbers, fps, loop)
+    data = _dump(project)
+    if max_project_json_bytes is not None and len(data) > max_project_json_bytes:
+        raise base.PenSB3Error(f"project.jsonが上限を超えました: {len(data):,} bytes")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=output.name + ".", suffix=".partial", dir=str(output.parent))
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            for filename, content in assets.items():
+                archive.writestr(filename, content)
+            archive.writestr("project.json", data)
+        size = temporary.stat().st_size
+        if max_size_bytes is not None and size > max_size_bytes:
+            raise base.PenSB3Error(f"SB3が指定上限を超えました: {size:,} bytes")
+        os.replace(temporary, output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return base.PenSB3Result(
+        output_path=output, frame_count=count, width=480, height=360, fps=fps,
+        encoded_data_bytes=used, project_json_bytes=len(data), output_bytes=size,
+        palette="fit", pixel_size=1,
+    )

@@ -1,0 +1,266 @@
+"""Rate-controlled quadtree delta codec that keeps project.json within a limit.
+
+The 480x360 frame is split into 12x9 root tiles of 40x40 pixels. Each frame
+only describes what changes on the (persistent) Pen layer, one ASCII character
+per token:
+
+    0..31   fill the node with palette color N
+    32..46  split the node; mask N-31 tells which of the 4 children follow
+    47..62  (root level only) leave the next N-46 root tiles unchanged
+
+An empty string means "nothing changed". For every frame the encoder picks the
+tree that minimises  error + lambda * characters  and binary-searches lambda so
+the frame fits its share of the total budget. It is lossy by design.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from .pen_sb3 import BW_COMPACT_ALPHABET as ALPHABET
+
+WIDTH, HEIGHT, ROOT = 480, 360, 40
+COLS, ROWS = WIDTH // ROOT, HEIGHT // ROOT
+ROOTS = COLS * ROWS
+LEVELS = 7  # node sizes: 40, 20, 10, 5, 2-3, 1-2, 0-1
+COLORS = 32
+SPLIT_BASE = 31
+SKIP_BASE = 46
+MAX_SKIP = 16
+MIN_LAMBDA = 600.0
+# Approximate perceptual weighting of R, G, B.
+WEIGHT = np.array([1.4, 2.0, 1.7], dtype=np.float32)
+
+
+def _bounds(level: int) -> list[int]:
+    """Node boundaries inside one root; same floor(size / 2) rule as Scratch."""
+    edges = [0, ROOT]
+    for _ in range(level):
+        out = [0]
+        for a, b in zip(edges, edges[1:]):
+            out += [a + (b - a) // 2, b]
+        edges = out
+    return edges
+
+
+BOUNDS = [_bounds(level) for level in range(LEVELS)]
+
+
+def _quad_sum(a: np.ndarray) -> np.ndarray:
+    """Sum each 2x2 block of children (axes 1 and 2)."""
+    a = a[:, 0::2] + a[:, 1::2]
+    return a[:, :, 0::2] + a[:, :, 1::2]
+
+
+# The finest level holds single pixels; some slots are empty (size 0).
+_LEAF = np.array(BOUNDS[-1][:-1]).clip(0, ROOT - 1)
+_USED = np.diff(BOUNDS[-1]).astype(np.float32)
+
+
+def _tiles(image: np.ndarray) -> np.ndarray:
+    """(360, 480, ...) -> (ROOTS, 40, 40, ...)."""
+    t = image.reshape((ROWS, ROOT, COLS, ROOT) + image.shape[2:]).swapaxes(1, 2)
+    return t.reshape((ROOTS, ROOT, ROOT) + image.shape[2:])
+
+
+def _pyramid(tiles: np.ndarray) -> list[np.ndarray]:
+    """Per-node sums for every level, coarsest first."""
+    mask = np.outer(_USED, _USED)
+    leaf = tiles[:, _LEAF[:, None], _LEAF[None, :]]
+    leaf = leaf * mask.reshape(mask.shape + (1,) * (leaf.ndim - 3))
+    out = [leaf]
+    for _ in range(LEVELS - 1):
+        out.append(_quad_sum(out[-1]))
+    return out[::-1]
+
+
+def build_palette(samples: np.ndarray, iterations: int = 12) -> np.ndarray:
+    """Deterministic k-means over RGB samples (N, 3) -> (32, 3) uint8."""
+    colors, counts = np.unique((samples >> 2).astype(np.uint8), axis=0, return_counts=True)
+    points = (colors.astype(np.float32) * 4 + 2) * WEIGHT
+    # Farthest-point initialisation keeps small but distinct colors.
+    centers = [points[counts.argmax()]]
+    distance = ((points - centers[0]) ** 2).sum(1)
+    while len(centers) < COLORS:
+        centers.append(points[(distance * np.sqrt(counts)).argmax()])
+        distance = np.minimum(distance, ((points - centers[-1]) ** 2).sum(1))
+    centers = np.array(centers)
+    for _ in range(iterations):
+        label = ((points[:, None] - centers[None]) ** 2).sum(2).argmin(1)
+        total = np.bincount(label, weights=counts, minlength=COLORS)
+        for channel in range(3):
+            mean = np.bincount(label, weights=counts * points[:, channel], minlength=COLORS)
+            centers[:, channel] = np.where(total > 0, mean / np.maximum(total, 1), centers[:, channel])
+    rgb = np.clip(np.rint(centers / WEIGHT), 0, 255).astype(np.uint8)
+    # Snap near-black / near-white so flat backgrounds stay clean.
+    rgb[(rgb <= 6).all(1)] = 0
+    rgb[(rgb >= 249).all(1)] = 255
+    return rgb
+
+
+AREAS = _pyramid(np.ones((ROOTS, ROOT, ROOT), dtype=np.float32))
+
+
+class FitEncoder:
+    """Closed-loop encoder: it tracks exactly what the Pen layer shows."""
+
+    def __init__(self, palette: np.ndarray) -> None:
+        self.palette = palette.astype(np.uint8)
+        self.weighted = self.palette.astype(np.float32) * WEIGHT
+        grid = np.arange(64, dtype=np.float32) * 4 + 2
+        self.lut = np.empty((64, 64, 64), dtype=np.uint8)
+        for r in range(64):
+            g, b = np.meshgrid(grid, grid, indexing="ij")
+            cube = np.stack([np.full_like(g, grid[r]), g, b], -1) * WEIGHT
+            self.lut[r] = ((cube[:, :, None] - self.weighted) ** 2).sum(-1).argmin(-1)
+        self.lam = MIN_LAMBDA
+        # The cleared stage is white.
+        self.canvas = np.full((HEIGHT, WIDTH, 3), 255, dtype=np.float32) * WEIGHT
+
+    def encode(self, rgb: bytes, limit: int) -> str:
+        target = np.frombuffer(rgb, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3).astype(np.float32) * WEIGHT
+        error = ((self.canvas - target) ** 2).sum(2)
+        error_tiles = _tiles(error)
+        cur0 = error_tiles.sum((1, 2))
+        active = np.nonzero(cur0 > MIN_LAMBDA)[0]
+        if not len(active) or limit < 2:
+            return ""
+
+        target_tiles = _tiles(target)[active]
+        sums = _pyramid(target_tiles)
+        squares = _pyramid((target_tiles * target_tiles).sum(3))
+        errors = _pyramid(error_tiles[active])
+        current, fill, color = [], [], []
+        # 1px nodes only matter when the picture is calm enough to afford them.
+        depth = LEVELS if self.lam < 5000 else LEVELS - 1
+        for level in range(depth):
+            area = AREAS[level][active]
+            total = sums[level]
+            square = squares[level]
+            mean = total / np.maximum(area, 1)[..., None]
+            q = np.clip(mean / WEIGHT / 4, 0, 63).astype(np.intp)
+            index = self.lut[q[..., 0], q[..., 1], q[..., 2]]
+            c = self.weighted[index]
+            c0, c1, c2 = c[..., 0], c[..., 1], c[..., 2]
+            d = (square - 2 * (c0 * total[..., 0] + c1 * total[..., 1] + c2 * total[..., 2])
+                 + area * (c0 * c0 + c1 * c1 + c2 * c2))
+            d[area == 0] = np.inf
+            current.append(errors[level])
+            fill.append(d.astype(np.float32))
+            color.append(index)
+
+        def solve(lam: float):
+            choices = [None] * depth
+            cost = chars = None
+            for level in range(depth - 1, -1, -1):
+                best = current[level]
+                choice = np.zeros(best.shape, dtype=np.uint8)
+                length = np.zeros(best.shape, dtype=np.int16)
+                filled = fill[level] + lam
+                use = filled < best
+                best = np.where(use, filled, best)
+                choice[use] = 1
+                length[use] = 1
+                if cost is not None:
+                    split = _quad_sum(cost) + lam
+                    inner = _quad_sum(chars)
+                    use = (inner > 0) & (split < best)
+                    best = np.where(use, split, best)
+                    choice[use] = 2
+                    length = np.where(use, inner + 1, length)
+                cost, chars = best, length
+                choices[level] = choice
+            roots = chars[:, 0, 0]
+            coded = active[roots > 0]
+            gaps = np.diff(np.concatenate(([-1], coded))) - 1
+            total = int(roots.sum()) + int(((gaps + MAX_SKIP - 1) // MAX_SKIP).sum())
+            return total, choices
+
+        # Search lambda around the previous frame's value: fewer iterations.
+        low, high = np.log(MIN_LAMBDA), np.log(float(cur0.max()) + 1)
+        probe = min(max(np.log(self.lam), low), high)
+        step, best, over, fits = 0.7, None, None, None
+        for _ in range(16):
+            total, trial = solve(float(np.exp(probe)))
+            if total <= limit:
+                fits, best = probe, trial
+                if total >= 0.9 * limit or probe <= low:
+                    break
+            else:
+                over = probe
+            if over is not None and fits is not None:
+                if fits - over < 0.1:
+                    break
+                probe = (over + fits) / 2
+            elif fits is None:
+                probe += step
+                step *= 2
+            else:
+                probe = max(low, probe - step)
+                step *= 2
+        if best is None:
+            return ""  # Not even the coarsest update fits; wait for credit.
+        self.lam = float(np.exp(fits))
+        choices = best
+        return self._serialize(active, choices, color)
+
+    def _serialize(self, active, choices, color) -> str:
+        out: list[str] = []
+        previous = -1
+        for slot, root in enumerate(active):
+            if not choices[0][slot, 0, 0]:
+                continue
+            gap = int(root) - previous - 1
+            while gap > 0:
+                run = min(gap, MAX_SKIP)
+                out.append(ALPHABET[SKIP_BASE + run])
+                gap -= run
+            previous = int(root)
+            ox, oy = (int(root) % COLS) * ROOT, (int(root) // COLS) * ROOT
+
+            def emit(level: int, i: int, j: int) -> None:
+                if choices[level][slot, i, j] == 1:
+                    index = int(color[level][slot, i, j])
+                    out.append(ALPHABET[index])
+                    e = BOUNDS[level]
+                    self.canvas[oy + e[i]:oy + e[i + 1], ox + e[j]:ox + e[j + 1]] = self.weighted[index]
+                    return
+                children = [
+                    (2 * i + dy, 2 * j + dx) for dy in (0, 1) for dx in (0, 1)
+                ]
+                used = [bool(choices[level + 1][slot, y, x]) for y, x in children]
+                out.append(ALPHABET[SPLIT_BASE + sum(1 << k for k, u in enumerate(used) if u)])
+                for (y, x), u in zip(children, used):
+                    if u:
+                        emit(level + 1, y, x)
+
+            emit(0, 0, 0)
+        return "".join(out)
+
+
+def decode_into(code: str, canvas: np.ndarray, palette: np.ndarray) -> None:
+    """Apply one frame to a (360, 480, 3) canvas, mirroring the Scratch blocks."""
+    values = [ALPHABET.index(ch) for ch in code]
+    pointer = root = 0
+
+    def node(x: int, y: int, w: int, h: int) -> None:
+        nonlocal pointer
+        value = values[pointer]
+        pointer += 1
+        if value < COLORS:
+            canvas[y:y + h, x:x + w] = palette[value]
+            return
+        mask = value - SPLIT_BASE
+        a, c = w // 2, h // 2
+        for k, child in enumerate(
+            ((x, y, a, c), (x + a, y, w - a, c), (x, y + c, a, h - c), (x + a, y + c, w - a, h - c))
+        ):
+            if mask >> k & 1:
+                node(*child)
+
+    while pointer < len(values):
+        if values[pointer] > SKIP_BASE:
+            root += values[pointer] - SKIP_BASE
+            pointer += 1
+        else:
+            node((root % COLS) * ROOT, (root // COLS) * ROOT, ROOT, ROOT)
+            root += 1

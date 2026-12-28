@@ -141,11 +141,11 @@ def build_pen_main(argv: list[str]) -> int:
     )
     parser.add_argument("input", type=Path, help="入力VTSB3ファイル")
     parser.add_argument("-o", "--output", type=Path, required=True, help="出力SB3ファイル")
-    parser.add_argument("--scale", type=_positive_int, default=2,
-                        help="平均縮小率（既定: 2。480x360を240x180にする）")
+    parser.add_argument("--scale", type=_positive_int, default=None,
+                        help="平均縮小率（既定: 2、fitは1。2なら480x360を240x180にする）")
     parser.add_argument("--every", type=_positive_int, default=1,
                         help="何フレームごとに1枚採用するか（既定: 1）")
-    parser.add_argument("--palette", choices=("color16", "bw", "three-tone", "ordered"),
+    parser.add_argument("--palette", choices=("color16", "bw", "three-tone", "ordered", "fit"),
                         default="color16", help="Pen用の自動16色カラー/白黒/3階調/ディザ方式")
     parser.add_argument("--threshold", type=int, default=128,
                         help="bwパレットの白黒しきい値（0〜255、既定: 128）")
@@ -155,6 +155,8 @@ def build_pen_main(argv: list[str]) -> int:
                         help="SB3全体のサイズ上限（MiB）")
     _add_project_json_limit_arguments(parser)
     args = parser.parse_args(argv)
+    if args.scale is None:
+        args.scale = 1 if args.palette == "fit" else 2
 
     if not 0 <= args.threshold <= 255:
         parser.error("--thresholdは0〜255で指定してください。")
@@ -234,11 +236,11 @@ def convert_pen_main(argv: list[str]) -> int:
                         help="再開用ファイルとVTSB3を保存するフォルダー（既定: 出力名.sb3.work）")
     parser.add_argument("--rebuild-vtsb3", action="store_true",
                         help="保存済みVTSB3を使わず、MP4から作り直す")
-    parser.add_argument("--scale", type=_positive_int, default=2,
-                        help="Pen描画用の平均縮小率（既定: 2）")
+    parser.add_argument("--scale", type=_positive_int, default=None,
+                        help="Pen描画用の平均縮小率（既定: 2、fitは1）")
     parser.add_argument("--every", type=_positive_int, default=1,
                         help="何フレームごとに1枚採用するか（既定: 1）")
-    parser.add_argument("--palette", choices=("color16", "bw", "three-tone", "ordered"),
+    parser.add_argument("--palette", choices=("color16", "bw", "three-tone", "ordered", "fit"),
                         default="color16", help="Pen用パレット")
     parser.add_argument("--threshold", type=int, default=128,
                         help="bwパレットのしきい値（0〜255、既定: 128）")
@@ -248,6 +250,8 @@ def convert_pen_main(argv: list[str]) -> int:
                         help="出力SB3全体のサイズ上限（MiB）")
     _add_project_json_limit_arguments(parser)
     args = parser.parse_args(argv)
+    if args.scale is None:
+        args.scale = 1 if args.palette == "fit" else 2
 
     if not 0 <= args.threshold <= 255:
         parser.error("--thresholdは0〜255で指定してください。")
