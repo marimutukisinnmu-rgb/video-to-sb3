@@ -36,6 +36,9 @@ COLOR16_COUNT = 16
 COLOR16_ESCAPE = 34
 COLOR16_SKIP = 16
 COLOR16_PACKED = 17
+COLOR16_PACKED_1BIT = 18
+COLOR16_PACKED_2BIT = 19
+COLOR16_PACKED_3BIT = 20
 COLOR16_PACK_MIN_PIXELS = 12
 COLOR16_RUNTIME_SKIP = -1
 
@@ -381,9 +384,18 @@ def _encode_color16_rows(
     *,
     previous_rows: Any = None,
 ) -> str:
-    """Encode color16 with cost-selected RLE, temporal skips, and mixed 4-bit spans."""
+    """Encode color16 using cost-selected RLE, local palettes, and 4-bit packing."""
     symbols = BW_COMPACT_ALPHABET
     encoded: list[str] = []
+
+    # (token, bits per pixel, maximum local colors, pixels per symbol)
+    # 1/2/3 bpp modes are useful for flat or locally limited-color regions.
+    packing_modes = (
+        (COLOR16_PACKED_1BIT, 1, 2, 6),
+        (COLOR16_PACKED_2BIT, 2, 4, 3),
+        (COLOR16_PACKED_3BIT, 3, 8, 2),
+        (COLOR16_PACKED, 4, 16, 3),
+    )
 
     def token_at(values: Any, previous_values: Any, position: int) -> int:
         value = int(values[position])
@@ -394,17 +406,17 @@ def _encode_color16_rows(
     def append_run_length(run_length: int) -> None:
         if run_length <= 65:
             encoded.append(symbols[run_length - 3])
-        else:
-            extra = run_length - 66
-            encoded.append(symbols[63])
-            while True:
-                digit = extra & 0x1F
-                extra >>= 5
-                if extra:
-                    digit |= 0x20
-                encoded.append(symbols[digit])
-                if not extra:
-                    break
+            return
+        extra = run_length - 66
+        encoded.append(symbols[63])
+        while True:
+            digit = extra & 0x1F
+            extra >>= 5
+            if extra:
+                digit |= 0x20
+            encoded.append(symbols[digit])
+            if not extra:
+                break
 
     def run_length_symbol_count(run_length: int) -> int:
         if run_length <= 65:
@@ -414,7 +426,7 @@ def _encode_color16_rows(
         while extra >= 32:
             extra >>= 5
             digit_count += 1
-        return 1 + digit_count  # marker plus Varint digits
+        return 1 + digit_count
 
     def rle_symbol_count(
         values: Any,
@@ -445,12 +457,26 @@ def _encode_color16_rows(
         previous_values: Any,
         start: int,
         pixel_count: int,
+        mode: tuple[int, int, int, int],
+        palette_map: list[int],
     ) -> None:
-        encoded.extend((
-            symbols[COLOR16_ESCAPE],
-            symbols[COLOR16_PACKED],
-        ))
+        token_code, bits_per_pixel, _max_colors, pixels_per_symbol = mode
+        encoded.extend((symbols[COLOR16_ESCAPE], symbols[token_code]))
         append_run_length(pixel_count)
+
+        if bits_per_pixel < 4:
+            # Store the local-to-global palette table as raw 4-bit palette IDs.
+            encoded.extend(symbols[color] for color in palette_map)
+            local_lookup = {color: index for index, color in enumerate(palette_map)}
+            for offset in range(start, start + pixel_count, pixels_per_symbol):
+                packed = 0
+                for position in range(offset, offset + pixels_per_symbol):
+                    local_index = local_lookup[token_at(values, previous_values, position)]
+                    packed = (packed << bits_per_pixel) | local_index
+                encoded.append(symbols[packed])
+            return
+
+        # Full 16-color mode: three 4-bit palette IDs fit in two 6-bit symbols.
         for offset in range(start, start + pixel_count, 3):
             color0 = token_at(values, previous_values, offset)
             color1 = token_at(values, previous_values, offset + 1)
@@ -471,10 +497,9 @@ def _encode_color16_rows(
         while x < width:
             token = token_at(values, previous_values, x)
 
-            # A packed span can contain any mixture of the 16 palette colors.
-            # Compare its exact symbol cost with RLE; unchanged pixels remain
-            # separate Delta Skip spans because token 16 does not fit in a nibble.
             if token != COLOR16_SKIP:
+                # Only contiguous changed pixels can be packed. Delta Skip
+                # spans remain explicit so the previous frame is preserved.
                 segment_end = x
                 while (
                     segment_end < width
@@ -482,50 +507,70 @@ def _encode_color16_rows(
                 ):
                     segment_end += 1
 
-                packed_pixels = ((segment_end - x) // 3) * 3
-                if packed_pixels >= COLOR16_PACK_MIN_PIXELS:
-                    original_rle_cost = rle_symbol_count(
-                        values, previous_values, x, segment_end
-                    )
-                    suffix_rle_cost = rle_symbol_count(
-                        values, previous_values, x + packed_pixels, segment_end
-                    )
-                    packed_cost = (
-                        2 + run_length_symbol_count(packed_pixels)
-                        + 2 * (packed_pixels // 3)
-                        + suffix_rle_cost
-                    )
-                    if packed_cost < original_rle_cost:
-                        append_packed_span(
-                            values, previous_values, x, packed_pixels
-                        )
-                        x += packed_pixels
+                original_rle_cost = rle_symbol_count(
+                    values, previous_values, x, segment_end
+                )
+                best_candidate: tuple[
+                    int, int, tuple[int, int, int, int], list[int]
+                ] | None = None
+
+                for mode in packing_modes:
+                    token_code, bits_per_pixel, max_colors, pixels_per_symbol = mode
+                    seen: list[int] = []
+                    seen_set: set[int] = set()
+                    prefix_end = x
+                    while prefix_end < segment_end:
+                        color = token_at(values, previous_values, prefix_end)
+                        if color not in seen_set:
+                            if len(seen) >= max_colors:
+                                break
+                            seen.append(color)
+                            seen_set.add(color)
+                        prefix_end += 1
+
+                    packed_pixels = (
+                        (prefix_end - x) // pixels_per_symbol
+                    ) * pixels_per_symbol
+                    if packed_pixels < COLOR16_PACK_MIN_PIXELS:
                         continue
 
-                # Preserve the old singleton optimization as a fallback: a
-                # short noisy prefix can still win even when the whole mixed
-                # segment is better represented by RLE.
-                singleton_end = x
-                singleton_count = 0
-                while singleton_end < segment_end:
-                    candidate = token_at(values, previous_values, singleton_end)
-                    run_end = singleton_end + 1
-                    while (
-                        run_end < segment_end
-                        and token_at(values, previous_values, run_end) == candidate
-                    ):
-                        run_end += 1
-                    if run_end - singleton_end != 1:
-                        break
-                    singleton_count += 1
-                    singleton_end = run_end
+                    if bits_per_pixel < 4:
+                        palette_map: list[int] = []
+                        palette_seen: set[int] = set()
+                        for position in range(x, x + packed_pixels):
+                            color = token_at(values, previous_values, position)
+                            if color not in palette_seen:
+                                palette_seen.add(color)
+                                palette_map.append(color)
+                    else:
+                        palette_map = []
 
-                singleton_pixels = (singleton_count // 3) * 3
-                if singleton_pixels >= COLOR16_PACK_MIN_PIXELS:
-                    append_packed_span(
-                        values, previous_values, x, singleton_pixels
+                    payload_symbols = (
+                        packed_pixels // pixels_per_symbol
+                        if bits_per_pixel < 4
+                        else (packed_pixels // 3) * 2
                     )
-                    x += singleton_pixels
+                    suffix_cost = rle_symbol_count(
+                        values, previous_values, x + packed_pixels, segment_end
+                    )
+                    candidate_cost = (
+                        2 + run_length_symbol_count(packed_pixels)
+                        + len(palette_map) + payload_symbols + suffix_cost
+                    )
+                    if candidate_cost < original_rle_cost and (
+                        best_candidate is None
+                        or candidate_cost < best_candidate[0]
+                    ):
+                        best_candidate = (
+                            candidate_cost, packed_pixels, mode, palette_map
+                        )
+
+                if best_candidate is not None:
+                    _cost, packed_pixels, mode, palette_map = best_candidate
+                    append_packed_span(
+                        values, previous_values, x, packed_pixels, mode, palette_map
+                    )
+                    x += packed_pixels
                     continue
 
             end = x + 1
@@ -621,6 +666,33 @@ def _decode_color16_frame_record(
                             ((first & 0x03) << 2) | (second >> 4),
                             second & 0x0F,
                         ))
+                    continue
+
+                packed_specs = {
+                    COLOR16_PACKED_1BIT: (1, 6, 2),
+                    COLOR16_PACKED_2BIT: (2, 3, 4),
+                    COLOR16_PACKED_3BIT: (3, 2, 8),
+                }
+                if token_code in packed_specs:
+                    bits_per_pixel, pixels_per_symbol, palette_size = packed_specs[token_code]
+                    if (
+                        run_length < COLOR16_PACK_MIN_PIXELS
+                        or run_length % pixels_per_symbol
+                        or len(pixels) + run_length > width
+                    ):
+                        raise PenSB3Error("カラー16色レコードの低ビットパック長が不正です。")
+                    palette_map = [read_symbol() for _ in range(palette_size)]
+                    if any(color >= COLOR16_COUNT for color in palette_map):
+                        raise PenSB3Error("カラー16色レコードのローカルパレットが不正です。")
+                    mask = (1 << bits_per_pixel) - 1
+                    for _ in range(run_length // pixels_per_symbol):
+                        packed = read_symbol()
+                        for pixel_index in range(pixels_per_symbol):
+                            shift = (pixels_per_symbol - pixel_index - 1) * bits_per_pixel
+                            local_index = (packed >> shift) & mask
+                            if local_index >= palette_size:
+                                raise PenSB3Error("カラー16色レコードのパレット参照が不正です。")
+                            pixels.append(palette_map[local_index])
                     continue
 
                 if token_code > COLOR16_SKIP:

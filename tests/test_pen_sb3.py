@@ -301,6 +301,90 @@ class Color16EncodingTests(unittest.TestCase):
         self.assertTrue(is_keyframe)
         self.assertEqual(decoded, expected)
 
+    def test_color16_selects_local_palette_bit_depths(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        cases = (
+            (2, 1, BW_COMPACT_ALPHABET[18]),
+            (4, 2, BW_COMPACT_ALPHABET[19]),
+            (8, 3, BW_COMPACT_ALPHABET[20]),
+        )
+        for color_count, token, expected_marker in cases:
+            with self.subTest(color_count=color_count):
+                pattern = [index % color_count for index in range(120)]
+                rgb = b"".join(bytes(palette[index]) for index in pattern)
+                code, rows = encode_pen_frame_record(
+                    rgb, len(pattern), 1, palette="color16", scale=1,
+                    color_palette=palette, color_lookup=lookup,
+                )
+                packed_marker = (
+                    BW_COMPACT_ALPHABET[34] + expected_marker
+                )
+                self.assertIn(packed_marker, code[4:])
+                decoded, is_keyframe = decode_pen_frame_record(
+                    code, len(pattern), 1
+                )
+                expected = rows.tolist() if hasattr(rows, "tolist") else rows
+                self.assertTrue(is_keyframe)
+                self.assertEqual(decoded, expected)
+
+    def test_color16_local_palette_delta_round_trip(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        width = 120
+        original = b"".join(bytes(palette[index % 2]) for index in range(width))
+        _first, previous_rows = encode_pen_frame_record(
+            original, width, 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        changed = bytearray(original)
+        for index in range(30, 90):
+            changed[index * 3:index * 3 + 3] = bytes(palette[(index + 1) % 2])
+        second, current_rows = encode_pen_frame_record(
+            bytes(changed), width, 1, palette="color16", scale=1,
+            previous_rows=previous_rows,
+            color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(second.startswith("E017"))
+        self.assertIn(
+            BW_COMPACT_ALPHABET[34] + BW_COMPACT_ALPHABET[18],
+            second[4:],
+        )
+        previous = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
+        expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+        decoded, is_keyframe = decode_pen_frame_record(
+            second, width, 1, previous_rows=previous
+        )
+        self.assertFalse(is_keyframe)
+        self.assertEqual(decoded, expected)
+
+    def test_color16_mixed_bit_depths_fall_back_without_size_regression(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        pattern = [index % 16 for index in range(120)]
+        rgb = b"".join(bytes(palette[index]) for index in pattern)
+        code, rows = encode_pen_frame_record(
+            rgb, len(pattern), 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        decoded, is_keyframe = decode_pen_frame_record(code, len(pattern), 1)
+        expected = rows.tolist() if hasattr(rows, "tolist") else rows
+        self.assertTrue(is_keyframe)
+        self.assertEqual(decoded, expected)
+        self.assertNotIn(
+            BW_COMPACT_ALPHABET[34] + BW_COMPACT_ALPHABET[18],
+            code[4:],
+        )
+
     def test_color16_packed_span_works_inside_temporal_delta(self):
         palette = [
             (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
