@@ -402,43 +402,50 @@ def _encode_color16_rows(
 
     # A tile is eligible only when every pixel in its 8x8 area is unchanged.
     # The row-oriented Scratch renderer consumes one compact marker per tile row.
-    unchanged_tiles: set[tuple[int, int]] = set()
+    unchanged_tiles: list[list[bool]] | None = None
     if previous_rows is not None:
         tile_size = COLOR16_TILE_SIZE
         tile_rows = len(rows) // tile_size
         tile_columns = width // tile_size
-        np = _numpy()
-        if np is not None and tile_rows and tile_columns:
-            current_array = np.asarray(rows, dtype=np.uint8)
-            previous_array = np.asarray(previous_rows, dtype=np.uint8)
-            current_tiles = current_array[
-                :tile_rows * tile_size, :tile_columns * tile_size
-            ].reshape(tile_rows, tile_size, tile_columns, tile_size)
-            previous_tiles = previous_array[
-                :tile_rows * tile_size, :tile_columns * tile_size
-            ].reshape(tile_rows, tile_size, tile_columns, tile_size)
-            tile_matches = np.all(current_tiles == previous_tiles, axis=(1, 3))
-            unchanged_tiles = {
-                (int(tile_y) * tile_size, int(tile_x) * tile_size)
-                for tile_y, tile_x in np.argwhere(tile_matches)
-            }
-        elif tile_rows and tile_columns:
-            current_all = [
-                row.tolist() if hasattr(row, "tolist") else row for row in rows
-            ]
-            previous_all = [
-                row.tolist() if hasattr(row, "tolist") else row
-                for row in previous_rows
-            ]
-            for tile_y in range(tile_rows):
-                for tile_x in range(tile_columns):
-                    y0, x0 = tile_y * tile_size, tile_x * tile_size
-                    if all(
-                        int(current_all[y][x]) == int(previous_all[y][x])
-                        for y in range(y0, y0 + tile_size)
-                        for x in range(x0, x0 + tile_size)
-                    ):
-                        unchanged_tiles.add((y0, x0))
+        if tile_rows and tile_columns:
+            np = _numpy()
+            if np is not None:
+                current_array = np.asarray(rows, dtype=np.uint8)
+                previous_array = np.asarray(previous_rows, dtype=np.uint8)
+                current_tiles = current_array[
+                    :tile_rows * tile_size, :tile_columns * tile_size
+                ].reshape(tile_rows, tile_size, tile_columns, tile_size)
+                previous_tiles = previous_array[
+                    :tile_rows * tile_size, :tile_columns * tile_size
+                ].reshape(tile_rows, tile_size, tile_columns, tile_size)
+                tile_matches = np.all(
+                    current_tiles == previous_tiles, axis=(1, 3)
+                )
+                # Keep the result as a compact 2D boolean matrix. Building a
+                # Python set of thousands of coordinate tuples for every
+                # frame was needlessly expensive.
+                unchanged_tiles = tile_matches.tolist()
+            else:
+                current_all = [
+                    row.tolist() if hasattr(row, "tolist") else row
+                    for row in rows
+                ]
+                previous_all = [
+                    row.tolist() if hasattr(row, "tolist") else row
+                    for row in previous_rows
+                ]
+                unchanged_tiles = [
+                    [False] * tile_columns for _ in range(tile_rows)
+                ]
+                for tile_y in range(tile_rows):
+                    y0 = tile_y * tile_size
+                    for tile_x in range(tile_columns):
+                        x0 = tile_x * tile_size
+                        unchanged_tiles[tile_y][tile_x] = all(
+                            int(current_all[y][x]) == int(previous_all[y][x])
+                            for y in range(y0, y0 + tile_size)
+                            for x in range(x0, x0 + tile_size)
+                        )
 
     def token_at(values: Any, previous_values: Any, position: int) -> int:
         value = int(values[position])
@@ -548,15 +555,22 @@ def _encode_color16_rows(
 
             # One marker means: preserve this aligned 8x8 tile from the prior frame.
             # Use it for at most two adjacent tiles; three or more are cheaper as one RLE skip.
+            tile_row_index = y // COLOR16_TILE_SIZE
+            tile_column_index = x // COLOR16_TILE_SIZE
             if (
                 previous_values is not None
+                and unchanged_tiles is not None
                 and x % COLOR16_TILE_SIZE == 0
-                and (y // COLOR16_TILE_SIZE * COLOR16_TILE_SIZE, x) in unchanged_tiles
+                and tile_row_index < len(unchanged_tiles)
+                and tile_column_index < len(unchanged_tiles[tile_row_index])
+                and unchanged_tiles[tile_row_index][tile_column_index]
             ):
                 tile_count = 0
+                tile_row = unchanged_tiles[tile_row_index]
                 while (
-                    (y // COLOR16_TILE_SIZE * COLOR16_TILE_SIZE,
-                     x + tile_count * COLOR16_TILE_SIZE) in unchanged_tiles
+                    tile_count < 3
+                    and tile_column_index + tile_count < len(tile_row)
+                    and tile_row[tile_column_index + tile_count]
                 ):
                     tile_count += 1
                 if 1 <= tile_count <= 2:
