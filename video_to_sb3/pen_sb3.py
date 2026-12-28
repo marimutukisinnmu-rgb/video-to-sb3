@@ -40,6 +40,8 @@ COLOR16_PACKED_1BIT = 18
 COLOR16_PACKED_2BIT = 19
 COLOR16_PACKED_3BIT = 20
 COLOR16_ROW_SKIP = 35
+COLOR16_TILE_SKIP = 36
+COLOR16_TILE_SIZE = 8
 COLOR16_PACK_MIN_PIXELS = 12
 COLOR16_RUNTIME_SKIP = -1
 
@@ -398,6 +400,46 @@ def _encode_color16_rows(
         (COLOR16_PACKED, 4, 16, 3),
     )
 
+    # A tile is eligible only when every pixel in its 8x8 area is unchanged.
+    # The row-oriented Scratch renderer consumes one compact marker per tile row.
+    unchanged_tiles: set[tuple[int, int]] = set()
+    if previous_rows is not None:
+        tile_size = COLOR16_TILE_SIZE
+        tile_rows = len(rows) // tile_size
+        tile_columns = width // tile_size
+        np = _numpy()
+        if np is not None and tile_rows and tile_columns:
+            current_array = np.asarray(rows, dtype=np.uint8)
+            previous_array = np.asarray(previous_rows, dtype=np.uint8)
+            current_tiles = current_array[
+                :tile_rows * tile_size, :tile_columns * tile_size
+            ].reshape(tile_rows, tile_size, tile_columns, tile_size)
+            previous_tiles = previous_array[
+                :tile_rows * tile_size, :tile_columns * tile_size
+            ].reshape(tile_rows, tile_size, tile_columns, tile_size)
+            tile_matches = np.all(current_tiles == previous_tiles, axis=(1, 3))
+            unchanged_tiles = {
+                (int(tile_y) * tile_size, int(tile_x) * tile_size)
+                for tile_y, tile_x in np.argwhere(tile_matches)
+            }
+        elif tile_rows and tile_columns:
+            current_all = [
+                row.tolist() if hasattr(row, "tolist") else row for row in rows
+            ]
+            previous_all = [
+                row.tolist() if hasattr(row, "tolist") else row
+                for row in previous_rows
+            ]
+            for tile_y in range(tile_rows):
+                for tile_x in range(tile_columns):
+                    y0, x0 = tile_y * tile_size, tile_x * tile_size
+                    if all(
+                        int(current_all[y][x]) == int(previous_all[y][x])
+                        for y in range(y0, y0 + tile_size)
+                        for x in range(x0, x0 + tile_size)
+                    ):
+                        unchanged_tiles.add((y0, x0))
+
     def token_at(values: Any, previous_values: Any, position: int) -> int:
         value = int(values[position])
         if previous_values is not None and value == int(previous_values[position]):
@@ -503,6 +545,26 @@ def _encode_color16_rows(
         x = 0
         while x < width:
             token = token_at(values, previous_values, x)
+
+            # One marker means: preserve this aligned 8x8 tile from the prior frame.
+            # Use it for at most two adjacent tiles; three or more are cheaper as one RLE skip.
+            if (
+                previous_values is not None
+                and x % COLOR16_TILE_SIZE == 0
+                and (y // COLOR16_TILE_SIZE * COLOR16_TILE_SIZE, x) in unchanged_tiles
+            ):
+                tile_count = 0
+                while (
+                    (y // COLOR16_TILE_SIZE * COLOR16_TILE_SIZE,
+                     x + tile_count * COLOR16_TILE_SIZE) in unchanged_tiles
+                ):
+                    tile_count += 1
+                if 1 <= tile_count <= 2:
+                    encoded.extend(
+                        symbols[COLOR16_TILE_SKIP] for _ in range(tile_count)
+                    )
+                    x += tile_count * COLOR16_TILE_SIZE
+                    continue
 
             if token != COLOR16_SKIP:
                 # Only contiguous changed pixels can be packed. Delta Skip
@@ -652,6 +714,18 @@ def _decode_color16_frame_record(
             continue
         while len(pixels) < width:
             symbol = read_symbol()
+            if symbol == COLOR16_TILE_SKIP:
+                if (
+                    is_keyframe or previous_rows is None
+                    or len(pixels) % COLOR16_TILE_SIZE != 0
+                    or len(pixels) + COLOR16_TILE_SIZE > width
+                ):
+                    raise PenSB3Error("カラー16色レコードのタイル差分トークンが不正です。")
+                start = len(pixels)
+                pixels.extend(
+                    previous_rows[y][start:start + COLOR16_TILE_SIZE]
+                )
+                continue
             if symbol == COLOR16_ESCAPE:
                 token_code = read_symbol()
                 length_code = read_symbol()
@@ -2237,10 +2311,31 @@ def _build_color16_play_frame_procedure(
     ])
     graph.substack(row_skip_if, "SUBSTACK", row_skip_color_set)
 
+    # A tile marker preserves one aligned 8-pixel row segment from an unchanged 8x8 tile.
+    tile_skip_if = graph.add(
+        "control_if_else", parent=row_skip_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_tile_skip = equals_expr(
+        tile_skip_if, variable(tile_skip_if, "token code"), COLOR16_TILE_SKIP
+    )
+    graph.data[tile_skip_if]["inputs"]["CONDITION"] = [2, is_tile_skip]
+    tile_skip_color_set = set_var(
+        tile_skip_if, "token color", _num(COLOR16_RUNTIME_SKIP)
+    )
+    tile_skip_length_set = set_var(
+        tile_skip_color_set, "run length", _num(COLOR16_TILE_SIZE)
+    )
+    tile_skip_advance = change_var(
+        tile_skip_length_set, "encode progress", _num(1)
+    )
+    graph.chain(tile_skip_color_set, [tile_skip_length_set, tile_skip_advance])
+    graph.substack(tile_skip_if, "SUBSTACK", tile_skip_color_set)
+
     # A single alphabet symbol stores token*2 + (run_length-1) for lengths 1 or 2.
     # Symbol 63 escapes to a token and a variable-length run length.
     escape_if = graph.add(
-        "control_if_else", parent=row_skip_if,
+        "control_if_else", parent=tile_skip_if,
         inputs={"CONDITION": [2, "pending"]},
     )
     is_escape = equals_expr(
@@ -2514,7 +2609,8 @@ def _build_color16_play_frame_procedure(
     graph.chain(direct_color_set, [direct_length_set, direct_advance])
     graph.substack(escape_if, "SUBSTACK", escape_token_set)
     graph.substack(escape_if, "SUBSTACK2", direct_color_set)
-    graph.substack(row_skip_if, "SUBSTACK2", escape_if)
+    graph.substack(tile_skip_if, "SUBSTACK2", escape_if)
+    graph.substack(row_skip_if, "SUBSTACK2", tile_skip_if)
 
     # Token 16 means "keep the pixels already on the Pen canvas".
     draw_if = graph.add(

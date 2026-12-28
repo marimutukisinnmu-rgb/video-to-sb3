@@ -164,6 +164,55 @@ class Color16EncodingTests(unittest.TestCase):
         self.assertEqual(restored, expected)
         self.assertLess(len(second), len(first))
 
+    def test_color16_unchanged_8x8_tiles_use_tile_skip_tokens(self):
+        palette = [(index * 17, index * 17, index * 17) for index in range(16)]
+        lookup = _build_color16_lookup(palette)
+        width, height = 24, 16
+        original = bytearray()
+        for y in range(height):
+            for x in range(width):
+                original.extend(palette[(x + y) % 4])
+
+        first, previous_rows = encode_pen_frame_record(
+            bytes(original), width, height, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(first.startswith("C017"))
+
+        changed = bytearray(original)
+        for y in range(8, 16):
+            for x in range(8, 16):
+                offset = (y * width + x) * 3
+                changed[offset:offset + 3] = bytes(palette[(x + y + 5) % 4])
+
+        second, current_rows = encode_pen_frame_record(
+            bytes(changed), width, height, palette="color16", scale=1,
+            previous_rows=previous_rows, color_palette=palette,
+            color_lookup=lookup,
+        )
+        self.assertTrue(second.startswith("E017"))
+        tile_marker = BW_COMPACT_ALPHABET[36]
+        self.assertGreaterEqual(second[4:].count(tile_marker), 16)
+
+        previous_list = (
+            previous_rows.tolist()
+            if hasattr(previous_rows, "tolist") else previous_rows
+        )
+        expected = (
+            current_rows.tolist()
+            if hasattr(current_rows, "tolist") else current_rows
+        )
+        restored, is_keyframe = decode_pen_frame_record(
+            second, width, height, previous_rows=previous_list
+        )
+        self.assertFalse(is_keyframe)
+        self.assertEqual(restored, expected)
+
+    def test_color16_tile_skip_is_rejected_in_keyframes(self):
+        tile_marker = BW_COMPACT_ALPHABET[36]
+        with self.assertRaises(PenSB3Error):
+            decode_pen_frame_record("C017" + tile_marker, 8, 1)
+
     def test_color16_extended_run_length_round_trip(self):
         palette = [(x * 17, x * 17, 255 - x * 17) for x in range(16)]
         lookup = _build_color16_lookup(palette)
