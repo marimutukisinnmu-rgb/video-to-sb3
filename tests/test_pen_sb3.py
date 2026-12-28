@@ -545,7 +545,7 @@ class Color16EncodingTests(unittest.TestCase):
             source = root / "color.vtsb3"
             output = root / "color.sb3"
             frames = []
-            for _frame in range(2):
+            for _frame in range(3):
                 data = bytearray()
                 colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
                 for y in range(360):
@@ -562,6 +562,9 @@ class Color16EncodingTests(unittest.TestCase):
             self.assertEqual(len(palette_entry[1]), 16)
             self.assertTrue(video_entry[1][0].startswith("C017"))
             self.assertEqual(video_entry[1][1], "R017")
+            # Frame 3 is a VTSB3 keyframe (interval=2), but Pen remains a
+            # sequential delta stream and can still reuse the identical frame.
+            self.assertEqual(video_entry[1][2], "R017")
             stage_variable_names = {entry[0] for entry in stage["variables"].values()}
             self.assertIn("length multiplier", stage_variable_names)
             self.assertIn("length continuation", stage_variable_names)
@@ -578,7 +581,7 @@ class Color16EncodingTests(unittest.TestCase):
             self.assertIn("packed map count", stage_variable_names)
             self.assertIn("packed map index", stage_variable_names)
             self.assertEqual(result.palette, "color16")
-            _validate_project(project, 2)
+            _validate_project(project, 3)
 
 class BWCompactEncodingTests(unittest.TestCase):
     @staticmethod

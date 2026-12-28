@@ -3835,7 +3835,10 @@ def build_pen_sb3(
                     rgb, header.width, header.height,
                     palette=palette, threshold=threshold, scale=scale,
                     previous_rows=previous_palette_rows,
-                    force_keyframe=(len(video_data) % header.keyframe_interval == 0),
+                    # Pen playback is strictly sequential. Only its first
+                    # frame must be self-contained; source VTSB3 keyframes do
+                    # not need to reset the native Pen delta chain.
+                    force_keyframe=(len(video_data) == 0),
                     color_palette=color_palette_rgb,
                     color_lookup=color_lookup,
                 )
