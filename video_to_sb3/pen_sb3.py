@@ -2745,6 +2745,7 @@ def _build_main_script(
     loop: bool,
     draw_arg_ids: list[str],
 ) -> None:
+    """Build playback against absolute deadlines without resetting Scratch's timer."""
     event = graph.add("event_whenflagclicked", top_level=True)
     clear = graph.add("pen_clear", parent=event)
     set_frame = graph.add(
@@ -2753,15 +2754,25 @@ def _build_main_script(
         inputs={"VALUE": _num(1)},
     )
 
+    def build_start_time(parent: str) -> str:
+        start_time_set = graph.add(
+            "data_setvariableto", parent=parent,
+            fields={"VARIABLE": ["start time", variable_ids["start time"]]},
+        )
+        timer_value = graph.reporter("sensing_timer", start_time_set)
+        graph.data[start_time_set]["inputs"]["VALUE"] = _reporter_input(timer_value, 10)
+        return start_time_set
+
     def build_repeat(parent: str) -> str:
         repeat = graph.add("control_repeat", parent=parent)
         graph.data[repeat]["inputs"]["TIMES"] = _num(frame_count, 6)
-        reset_timer = graph.add("sensing_resettimer", parent=repeat)
-        call = graph.add("procedures_call", parent=reset_timer,
-                         mutation=_call_mutation(
-                             "draw frame width %s height %s pixel %s code %s",
-                             draw_arg_ids,
-                         ))
+        call = graph.add(
+            "procedures_call", parent=repeat,
+            mutation=_call_mutation(
+                "draw frame width %s height %s pixel %s code %s",
+                draw_arg_ids,
+            ),
+        )
         frame_reporter = _variable(graph, call, "frame", variable_ids["frame"])
         item = graph.reporter(
             "data_itemoflist", call,
@@ -2774,32 +2785,72 @@ def _build_main_script(
             draw_arg_ids[2]: _num(pixel_size, 4),
             draw_arg_ids[3]: _reporter_input(item, 10, ""),
         }
-        inc = graph.add(
-            "data_changevariableby", parent=call,
-            fields={"VARIABLE": ["frame", variable_ids["frame"]]},
-            inputs={"VALUE": _num(1)},
-        )
+
+        # Frame numbers are 1-based. After drawing frame N, wait for the
+        # absolute boundary start_time + N / fps before starting frame N+1.
         period = max(Fraction(1, 30), Fraction(1, 1) / fps)
-        wait_if = graph.add("control_if", parent=inc)
+        deadline_set = graph.add(
+            "data_setvariableto", parent=call,
+            fields={"VARIABLE": ["deadline", variable_ids["deadline"]]},
+        )
+        deadline_frame = _variable(
+            graph, deadline_set, "frame", variable_ids["frame"]
+        )
+        frame_offset = graph.reporter(
+            "operator_multiply", deadline_set,
+            inputs={
+                "NUM1": _reporter_input(deadline_frame),
+                "NUM2": _num(float(period)),
+            },
+        )
+        start_time_value = _variable(
+            graph, deadline_set, "start time", variable_ids["start time"]
+        )
+        deadline_value = graph.reporter(
+            "operator_add", deadline_set,
+            inputs={
+                "NUM1": _reporter_input(start_time_value),
+                "NUM2": _reporter_input(frame_offset),
+            },
+        )
+        graph.data[deadline_set]["inputs"]["VALUE"] = _reporter_input(deadline_value, 10)
+
+        wait_if = graph.add("control_if", parent=deadline_set)
         condition_timer = graph.reporter("sensing_timer", wait_if)
+        condition_deadline = _variable(
+            graph, wait_if, "deadline", variable_ids["deadline"]
+        )
         should_wait = graph.reporter(
             "operator_lt", wait_if,
-            inputs={"OPERAND1": _reporter_input(condition_timer),
-                    "OPERAND2": _num(float(period))},
+            inputs={
+                "OPERAND1": _reporter_input(condition_timer),
+                "OPERAND2": _reporter_input(condition_deadline),
+            },
         )
         graph.data[wait_if]["inputs"]["CONDITION"] = [2, should_wait]
+
         wait = graph.add("control_wait", parent=wait_if)
         duration_timer = graph.reporter("sensing_timer", wait)
+        duration_deadline = _variable(
+            graph, wait, "deadline", variable_ids["deadline"]
+        )
         remaining = graph.reporter(
             "operator_subtract", wait,
-            inputs={"NUM1": _num(float(period)),
-                    "NUM2": _reporter_input(duration_timer)},
+            inputs={
+                "NUM1": _reporter_input(duration_deadline),
+                "NUM2": _reporter_input(duration_timer),
+            },
         )
         graph.data[wait]["inputs"]["DURATION"] = _reporter_input(remaining)
         graph.substack(wait_if, "SUBSTACK", wait)
-        graph.substack(repeat, "SUBSTACK", reset_timer)
-        graph.chain(reset_timer, [call])
-        graph.chain(call, [inc, wait_if])
+
+        inc = graph.add(
+            "data_changevariableby", parent=wait_if,
+            fields={"VARIABLE": ["frame", variable_ids["frame"]]},
+            inputs={"VALUE": _num(1)},
+        )
+        graph.substack(repeat, "SUBSTACK", call)
+        graph.chain(call, [deadline_set, wait_if, inc])
         return repeat
 
     graph.chain(clear, [set_frame])
@@ -2810,13 +2861,15 @@ def _build_main_script(
             fields={"VARIABLE": ["frame", variable_ids["frame"]]},
             inputs={"VALUE": _num(1)},
         )
-        repeat = build_repeat(reset_frame)
+        start_time_set = build_start_time(reset_frame)
+        repeat = build_repeat(start_time_set)
         graph.substack(forever, "SUBSTACK", reset_frame)
-        graph.chain(reset_frame, [repeat])
+        graph.chain(reset_frame, [start_time_set, repeat])
         graph.chain(set_frame, [forever])
     else:
-        repeat = build_repeat(set_frame)
-        graph.chain(set_frame, [repeat])
+        start_time_set = build_start_time(set_frame)
+        repeat = build_repeat(start_time_set)
+        graph.chain(set_frame, [start_time_set, repeat])
     graph.chain(event, [clear])
 
 
@@ -2935,7 +2988,7 @@ def _make_project(
     color_palette: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     graph = _Blocks()
-    variable_ids = {"frame": _uid()}
+    variable_ids = {"frame": _uid(), "start time": _uid(), "deadline": _uid()}
     list_id = _uid()
     lists = {list_id: ["video data", video_data]}
     if color_palette is not None:
@@ -3024,6 +3077,8 @@ def _make_project(
     }
     stage["variables"] = {
         variable_ids["frame"]: ["frame", 1],
+        variable_ids["start time"]: ["start time", 0],
+        variable_ids["deadline"]: ["deadline", 0],
     }
     if color_palette is not None:
         stage["variables"].update({
@@ -3134,8 +3189,8 @@ def _validate_project(project: dict[str, Any], frame_count: int) -> None:
         "procedures_call", "pen_clear", "pen_setPenSizeTo", "pen_setPenColorToColor",
         "pen_penDown", "pen_penUp", "motion_gotoxy", "motion_changexby",
         "motion_setx", "motion_changeyby", "control_repeat", "control_repeat_until",
-        "control_if", "control_if_else", "control_wait", "sensing_resettimer", "sensing_timer",
-        "operator_subtract", "operator_lt",
+        "control_if", "control_if_else", "control_wait", "sensing_timer",
+        "operator_add", "operator_multiply", "operator_subtract", "operator_lt",
     }
     if alphabet_entry is not None:
         required.update({

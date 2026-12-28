@@ -428,7 +428,12 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertEqual(prototypes[0]["mutation"]["warp"], "true")
             self.assertIn("pen_setPenColorToColor", opcodes)
             self.assertIn("motion_changexby", opcodes)
-            self.assertIn("sensing_resettimer", opcodes)
+            self.assertNotIn("sensing_resettimer", opcodes)
+            self.assertIn("operator_add", opcodes)
+            self.assertIn("operator_multiply", opcodes)
+            stage_variable_names = {entry[0] for entry in stage["variables"].values()}
+            self.assertIn("start time", stage_variable_names)
+            self.assertIn("deadline", stage_variable_names)
             self.assertIn("sensing_timer", opcodes)
             self.assertIn("control_if", opcodes)
             _validate_project(project, 2)
@@ -507,6 +512,13 @@ class PenSB3BuilderTests(unittest.TestCase):
                 and b.get("fields", {}).get("VARIABLE", [None])[0] == "frame"
             ]
             self.assertGreaterEqual(len(reset_blocks), 2)
+            start_time_sets = [
+                block for block in blocks.values()
+                if block["opcode"] == "data_setvariableto"
+                and block.get("fields", {}).get("VARIABLE", [None])[0] == "start time"
+            ]
+            self.assertEqual(len(start_time_sets), 1)
+            self.assertNotIn("sensing_resettimer", opcodes)
 
     def test_rejects_non_4_3_stage_fit_and_preserves_output(self):
         with tempfile.TemporaryDirectory() as directory:
