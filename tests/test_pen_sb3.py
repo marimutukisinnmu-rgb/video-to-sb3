@@ -419,6 +419,39 @@ class Color16EncodingTests(unittest.TestCase):
         self.assertFalse(is_keyframe)
         self.assertEqual(decoded, expected)
 
+    def test_color16_unchanged_rows_use_one_symbol_delta_skip(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        width, height = 48, 3
+        original = b"".join(
+            bytes(palette[(x + y) % 4])
+            for y in range(height)
+            for x in range(width)
+        )
+        _first, previous_rows = encode_pen_frame_record(
+            original, width, height, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        changed = bytearray(original)
+        changed[(width + 21) * 3:(width + 21) * 3 + 3] = bytes(palette[7])
+        second, current_rows = encode_pen_frame_record(
+            bytes(changed), width, height, palette="color16", scale=1,
+            previous_rows=previous_rows,
+            color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(second.startswith("E017"))
+        self.assertGreaterEqual(second[4:].count(BW_COMPACT_ALPHABET[35]), 2)
+        previous = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
+        expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+        decoded, is_keyframe = decode_pen_frame_record(
+            second, width, height, previous_rows=previous
+        )
+        self.assertFalse(is_keyframe)
+        self.assertEqual(decoded, expected)
+
     def test_color16_identical_frame_uses_compact_repeat_marker(self):
         palette = [
             (index * 17, (index * 29) % 256, (255 - index * 11) % 256)

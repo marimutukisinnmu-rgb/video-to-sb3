@@ -39,6 +39,7 @@ COLOR16_PACKED = 17
 COLOR16_PACKED_1BIT = 18
 COLOR16_PACKED_2BIT = 19
 COLOR16_PACKED_3BIT = 20
+COLOR16_ROW_SKIP = 35
 COLOR16_PACK_MIN_PIXELS = 12
 COLOR16_RUNTIME_SKIP = -1
 
@@ -496,6 +497,9 @@ def _encode_color16_rows(
             None if previous is None
             else (previous.tolist() if hasattr(previous, "tolist") else previous)
         )
+        if previous_values is not None and values == previous_values:
+            encoded.append(symbols[COLOR16_ROW_SKIP])
+            continue
         x = 0
         while x < width:
             token = token_at(values, previous_values, x)
@@ -640,6 +644,12 @@ def _decode_color16_frame_record(
     decoded: list[list[int]] = []
     for y in range(height):
         pixels: list[int] = []
+        if pos < len(body) and lookup.get(body[pos]) == COLOR16_ROW_SKIP:
+            pos += 1
+            if is_keyframe or previous_rows is None:
+                raise PenSB3Error("キーフレームに行スキップトークンがあります。")
+            decoded.append([int(value) for value in previous_rows[y]])
+            continue
         while len(pixels) < width:
             symbol = read_symbol()
             if symbol == COLOR16_ESCAPE:
@@ -2203,10 +2213,34 @@ def _build_color16_play_frame_procedure(
     )
     graph.substack(row_repeat_until, "SUBSTACK", token_code_set)
 
+    # A dedicated first-symbol marker skips an entire row from the previous frame.
+    row_skip_if = graph.add(
+        "control_if_else", parent=token_code_set,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_row_skip = equals_expr(
+        row_skip_if, variable(row_skip_if, "token code"), COLOR16_ROW_SKIP
+    )
+    graph.data[row_skip_if]["inputs"]["CONDITION"] = [2, is_row_skip]
+    row_skip_color_set = set_var(
+        row_skip_if, "token color", _num(COLOR16_RUNTIME_SKIP)
+    )
+    row_width_arg = _arg(graph, row_skip_color_set, "width")
+    row_skip_length_set = set_var(
+        row_skip_color_set, "run length", _reporter_input(row_width_arg)
+    )
+    row_skip_advance = change_var(
+        row_skip_length_set, "encode progress", _num(1)
+    )
+    graph.chain(row_skip_color_set, [
+        row_skip_length_set, row_skip_advance,
+    ])
+    graph.substack(row_skip_if, "SUBSTACK", row_skip_color_set)
+
     # A single alphabet symbol stores token*2 + (run_length-1) for lengths 1 or 2.
     # Symbol 63 escapes to a token and a variable-length run length.
     escape_if = graph.add(
-        "control_if_else", parent=token_code_set,
+        "control_if_else", parent=row_skip_if,
         inputs={"CONDITION": [2, "pending"]},
     )
     is_escape = equals_expr(
@@ -2480,10 +2514,11 @@ def _build_color16_play_frame_procedure(
     graph.chain(direct_color_set, [direct_length_set, direct_advance])
     graph.substack(escape_if, "SUBSTACK", escape_token_set)
     graph.substack(escape_if, "SUBSTACK2", direct_color_set)
+    graph.substack(row_skip_if, "SUBSTACK2", escape_if)
 
     # Token 16 means "keep the pixels already on the Pen canvas".
     draw_if = graph.add(
-        "control_if_else", parent=escape_if,
+        "control_if_else", parent=row_skip_if,
         inputs={"CONDITION": [2, "pending"]},
     )
     is_skip = equals_expr(
@@ -2800,7 +2835,7 @@ def _build_color16_play_frame_procedure(
         draw_if, "row progress",
         _reporter_input(variable(draw_if, "run length")),
     )
-    graph.chain(token_code_set, [escape_if, draw_if, row_progress_add])
+    graph.chain(token_code_set, [row_skip_if, draw_if, row_progress_add])
 
     # Return to the left edge and advance one Pen pixel row.
     reset_width = _arg(graph, row_repeat_until, "width")
