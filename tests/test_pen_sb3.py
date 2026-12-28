@@ -198,6 +198,63 @@ class Color16EncodingTests(unittest.TestCase):
         self.assertTrue(is_keyframe)
         self.assertEqual(decoded, expected)
 
+    def test_color16_packs_long_singleton_color_spans(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        width = 192
+        rgb = b"".join(bytes(palette[x % 16]) for x in range(width))
+
+        code, rows = encode_pen_frame_record(
+            rgb, width, 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+
+        packed_marker = BW_COMPACT_ALPHABET[34] + BW_COMPACT_ALPHABET[17]
+        self.assertTrue(code.startswith("C016"))
+        self.assertIn(packed_marker, code[4:])
+        self.assertLess(len(code[4:]), width)
+        decoded, is_keyframe = decode_pen_frame_record(code, width, 1)
+        expected = rows.tolist() if hasattr(rows, "tolist") else rows
+        self.assertTrue(is_keyframe)
+        self.assertEqual(decoded, expected)
+
+    def test_color16_packed_span_works_inside_temporal_delta(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        width = 240
+        original = b"".join(bytes(palette[x % 16]) for x in range(width))
+        _first, previous_rows = encode_pen_frame_record(
+            original, width, 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+
+        changed = bytearray(original)
+        for x in range(64, 128):
+            changed[x * 3:x * 3 + 3] = bytes(palette[(x + 5) % 16])
+
+        second, current_rows = encode_pen_frame_record(
+            bytes(changed), width, 1, palette="color16", scale=1,
+            previous_rows=previous_rows,
+            color_palette=palette, color_lookup=lookup,
+        )
+        previous = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
+        expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+        packed_marker = BW_COMPACT_ALPHABET[34] + BW_COMPACT_ALPHABET[17]
+
+        self.assertTrue(second.startswith("E016"))
+        self.assertIn(packed_marker, second[4:])
+        decoded, is_keyframe = decode_pen_frame_record(
+            second, width, 1, previous_rows=previous
+        )
+        self.assertFalse(is_keyframe)
+        self.assertEqual(decoded, expected)
+
     def test_color16_delta_short_skip_run_round_trip(self):
         palette = [(index * 16 + 8, 8, 8) for index in range(16)]
         lookup = _build_color16_lookup(palette)

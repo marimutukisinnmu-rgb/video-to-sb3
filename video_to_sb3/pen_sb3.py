@@ -35,6 +35,8 @@ BW_COMPACT_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&'()*+,-./:;<=>?@
 COLOR16_COUNT = 16
 COLOR16_ESCAPE = 34
 COLOR16_SKIP = 16
+COLOR16_PACKED = 17
+COLOR16_PACK_MIN_PIXELS = 12
 COLOR16_RUNTIME_SKIP = -1
 
 
@@ -379,9 +381,27 @@ def _encode_color16_rows(
     *,
     previous_rows: Any = None,
 ) -> str:
-    """Encode 16 colors plus temporal skip using short tokens and run escapes."""
+    """Encode color16 with RLE, temporal skips, and packed singleton spans."""
     symbols = BW_COMPACT_ALPHABET
     encoded: list[str] = []
+
+    def token_at(values: Any, previous_values: Any, position: int) -> int:
+        value = int(values[position])
+        if previous_values is not None and value == int(previous_values[position]):
+            return COLOR16_SKIP
+        return value
+
+    def append_run_length(run_length: int) -> None:
+        if run_length <= 65:
+            encoded.append(symbols[run_length - 3])
+        else:
+            extra = run_length - 66
+            encoded.extend((
+                symbols[63],
+                symbols[extra // 64],
+                symbols[extra % 64],
+            ))
+
     for y, row in enumerate(rows):
         values = row.tolist() if hasattr(row, "tolist") else row
         previous = None if previous_rows is None else previous_rows[y]
@@ -391,21 +411,51 @@ def _encode_color16_rows(
         )
         x = 0
         while x < width:
-            token = (
-                COLOR16_SKIP
-                if previous_values is not None and int(values[x]) == int(previous_values[x])
-                else int(values[x])
-            )
+            token = token_at(values, previous_values, x)
+
+            # RLE wins for repeated colors. For a long uninterrupted sequence
+            # of one-pixel color runs, three 4-bit indices fit in two symbols.
+            if token != COLOR16_SKIP:
+                singleton_end = x
+                singleton_count = 0
+                while singleton_end < width:
+                    candidate = token_at(values, previous_values, singleton_end)
+                    if candidate == COLOR16_SKIP:
+                        break
+                    run_end = singleton_end + 1
+                    while (
+                        run_end < width
+                        and token_at(values, previous_values, run_end) == candidate
+                    ):
+                        run_end += 1
+                    if run_end - singleton_end != 1:
+                        break
+                    singleton_count += 1
+                    singleton_end = run_end
+
+                packed_pixels = (singleton_count // 3) * 3
+                if packed_pixels >= COLOR16_PACK_MIN_PIXELS:
+                    encoded.extend((
+                        symbols[COLOR16_ESCAPE],
+                        symbols[COLOR16_PACKED],
+                    ))
+                    append_run_length(packed_pixels)
+                    for offset in range(x, x + packed_pixels, 3):
+                        color0 = token_at(values, previous_values, offset)
+                        color1 = token_at(values, previous_values, offset + 1)
+                        color2 = token_at(values, previous_values, offset + 2)
+                        first = (color0 << 2) | (color1 >> 2)
+                        second = ((color1 & 0x03) << 4) | color2
+                        encoded.append(symbols[first])
+                        encoded.append(symbols[second])
+                    x += packed_pixels
+                    continue
+
             end = x + 1
-            while end < width:
-                next_token = (
-                    COLOR16_SKIP
-                    if previous_values is not None
-                    and int(values[end]) == int(previous_values[end])
-                    else int(values[end])
-                )
-                if next_token != token:
-                    break
+            while (
+                end < width
+                and token_at(values, previous_values, end) == token
+            ):
                 end += 1
             run_length = end - x
             encoded_token = 0 if token == COLOR16_SKIP else token + 1
@@ -414,15 +464,7 @@ def _encode_color16_rows(
             else:
                 encoded.append(symbols[COLOR16_ESCAPE])
                 encoded.append(symbols[encoded_token])
-                if run_length <= 65:
-                    encoded.append(symbols[run_length - 3])
-                else:
-                    extra = run_length - 66
-                    encoded.extend((
-                        symbols[63],
-                        symbols[extra // 64],
-                        symbols[extra % 64],
-                    ))
+                append_run_length(run_length)
             x = end
     return "".join(encoded)
 
@@ -465,14 +507,32 @@ def _decode_color16_frame_record(
             symbol = read_symbol()
             if symbol == COLOR16_ESCAPE:
                 token_code = read_symbol()
-                if token_code > COLOR16_SKIP:
-                    raise PenSB3Error("カラー16色レコードのトークンが不正です。")
-                token = COLOR16_SKIP if token_code == 0 else token_code - 1
                 length_code = read_symbol()
                 if length_code < 63:
                     run_length = 3 + length_code
                 else:
                     run_length = 66 + read_symbol() * 64 + read_symbol()
+
+                if token_code == COLOR16_PACKED:
+                    if (
+                        run_length < COLOR16_PACK_MIN_PIXELS
+                        or run_length % 3
+                        or len(pixels) + run_length > width
+                    ):
+                        raise PenSB3Error("カラー16色レコードのパック長が不正です。")
+                    for _ in range(run_length // 3):
+                        first = read_symbol()
+                        second = read_symbol()
+                        pixels.extend((
+                            first >> 2,
+                            ((first & 0x03) << 2) | (second >> 4),
+                            second & 0x0F,
+                        ))
+                    continue
+
+                if token_code > COLOR16_SKIP:
+                    raise PenSB3Error("カラー16色レコードのトークンが不正です。")
+                token = COLOR16_SKIP if token_code == 0 else token_code - 1
             else:
                 token_code = symbol // 2
                 if token_code > COLOR16_SKIP:
@@ -1946,15 +2006,37 @@ def _build_color16_play_frame_procedure(
     )
     escape_token_code = alphabet_index(escape_if, escape_token_index)
     escape_token = subtract_expr(escape_if, escape_token_code, 1)
-    escape_color_set = set_var(
-        escape_if, "token color", _reporter_input(escape_token)
+    escape_token_set = set_var(
+        escape_if, "token code", _reporter_input(escape_token)
     )
+
+    packed_token_if = graph.add(
+        "control_if_else", parent=escape_token_set,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_packed_token = equals_expr(
+        packed_token_if, variable(packed_token_if, "token code"),
+        COLOR16_PACKED,
+    )
+    graph.data[packed_token_if]["inputs"]["CONDITION"] = [2, is_packed_token]
+    packed_color_set = set_var(
+        packed_token_if, "token color", _num(-2)
+    )
+    normal_escape_color = subtract_expr(
+        packed_token_if, variable(packed_token_if, "token code"), 1
+    )
+    normal_color_set = set_var(
+        packed_token_if, "token color", _reporter_input(normal_escape_color)
+    )
+    graph.substack(packed_token_if, "SUBSTACK", packed_color_set)
+    graph.substack(packed_token_if, "SUBSTACK2", normal_color_set)
+
     escape_length_index = add_expr(
-        escape_color_set, variable(escape_color_set, "encode progress"), 2
+        packed_token_if, variable(packed_token_if, "encode progress"), 2
     )
-    escape_length_code = alphabet_index(escape_color_set, escape_length_index)
+    escape_length_code = alphabet_index(packed_token_if, escape_length_index)
     escape_code_set = set_var(
-        escape_color_set, "token code", _reporter_input(escape_length_code)
+        packed_token_if, "token code", _reporter_input(escape_length_code)
     )
 
     long_length_if = graph.add(
@@ -2006,7 +2088,7 @@ def _build_color16_play_frame_procedure(
     )
     graph.chain(extended_length_set, [extended_advance])
     graph.substack(long_length_if, "SUBSTACK", extended_length_set)
-    graph.chain(escape_color_set, [escape_code_set, long_length_if])
+    graph.chain(escape_token_set, [packed_token_if, escape_code_set, long_length_if])
 
     # Non-escaped symbols decode to one or two pixels.
     direct_color_division = graph.reporter(
@@ -2068,16 +2150,154 @@ def _build_color16_play_frame_procedure(
     graph.substack(draw_if, "SUBSTACK", skip_up)
     graph.chain(skip_up, [skip_move])
 
+    packed_or_color_if = graph.add(
+        "control_if_else", parent=draw_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_packed = equals_expr(
+        packed_or_color_if, variable(packed_or_color_if, "token color"), -2
+    )
+    graph.data[packed_or_color_if]["inputs"]["CONDITION"] = [2, is_packed]
+
+    packed_loop = graph.add("control_repeat", parent=packed_or_color_if)
+    packed_group_count = graph.reporter(
+        "operator_divide", packed_or_color_if,
+        inputs={
+            "NUM1": _reporter_input(variable(packed_or_color_if, "run length")),
+            "NUM2": _num(3),
+        },
+    )
+    graph.data[packed_loop]["inputs"]["TIMES"] = _reporter_input(
+        packed_group_count, 6, "1"
+    )
+
+    packed_a_index = alphabet_index(
+        packed_loop, variable(packed_loop, "encode progress")
+    )
+    packed_a_set = set_var(
+        packed_loop, "packed a", _reporter_input(packed_a_index)
+    )
+    packed_b_position = add_expr(
+        packed_a_set, variable(packed_a_set, "encode progress"), 1
+    )
+    packed_b_index = alphabet_index(packed_a_set, packed_b_position)
+    packed_b_set = set_var(
+        packed_a_set, "packed b", _reporter_input(packed_b_index)
+    )
+
+    first_division = graph.reporter(
+        "operator_divide", packed_b_set,
+        inputs={
+            "NUM1": _reporter_input(variable(packed_b_set, "packed a")),
+            "NUM2": _num(4),
+        },
+    )
+    first_color = graph.reporter(
+        "operator_mathop", packed_b_set,
+        fields={"OPERATOR": ["floor", None]},
+        inputs={"NUM": _reporter_input(first_division)},
+    )
+    first_color_set = set_var(
+        packed_b_set, "packed color", _reporter_input(first_color)
+    )
+
+    def append_packed_pixel(parent: str) -> tuple[str, str]:
+        palette_index = add_expr(
+            parent, variable(parent, "packed color"), 1
+        )
+        palette_item = graph.reporter(
+            "data_itemoflist", parent,
+            fields={"LIST": ["color palette", color_palette_list_id]},
+            inputs={"INDEX": _reporter_input(palette_index)},
+        )
+        set_pixel_color = graph.add(
+            "pen_setPenColorToColor", parent=parent,
+            inputs={"COLOR": _reporter_input(palette_item, 9, "#000000")},
+        )
+        pen_down = graph.add("pen_penDown", parent=set_pixel_color)
+        draw_pixel = graph.add(
+            "motion_changexby", parent=pen_down,
+            inputs={"DX": _num(0)},
+        )
+        pen_up = graph.add("pen_penUp", parent=draw_pixel)
+        advance_x = graph.add(
+            "motion_changexby", parent=pen_up,
+            inputs={"DX": _reporter_input(_arg(graph, pen_up, "pixel"))},
+        )
+        graph.chain(set_pixel_color, [pen_down, draw_pixel, pen_up, advance_x])
+        return set_pixel_color, advance_x
+
+    first_pixel, first_pixel_tail = append_packed_pixel(first_color_set)
+
+    a_remainder = graph.reporter(
+        "operator_mod", first_pixel_tail,
+        inputs={
+            "NUM1": _reporter_input(variable(first_pixel_tail, "packed a")),
+            "NUM2": _num(4),
+        },
+    )
+    a_remainder_times_four = graph.reporter(
+        "operator_multiply", first_pixel_tail,
+        inputs={"NUM1": _reporter_input(a_remainder), "NUM2": _num(4)},
+    )
+    second_division = graph.reporter(
+        "operator_divide", first_pixel_tail,
+        inputs={
+            "NUM1": _reporter_input(variable(first_pixel_tail, "packed b")),
+            "NUM2": _num(16),
+        },
+    )
+    second_high_nibble = graph.reporter(
+        "operator_mathop", first_pixel_tail,
+        fields={"OPERATOR": ["floor", None]},
+        inputs={"NUM": _reporter_input(second_division)},
+    )
+    second_color = graph.reporter(
+        "operator_add", first_pixel_tail,
+        inputs={
+            "NUM1": _reporter_input(a_remainder_times_four),
+            "NUM2": _reporter_input(second_high_nibble),
+        },
+    )
+    second_color_set = set_var(
+        first_pixel_tail, "packed color", _reporter_input(second_color)
+    )
+    second_pixel, second_pixel_tail = append_packed_pixel(second_color_set)
+
+    third_color = graph.reporter(
+        "operator_mod", second_pixel_tail,
+        inputs={
+            "NUM1": _reporter_input(variable(second_pixel_tail, "packed b")),
+            "NUM2": _num(16),
+        },
+    )
+    third_color_set = set_var(
+        second_pixel_tail, "packed color", _reporter_input(third_color)
+    )
+    third_pixel, third_pixel_tail = append_packed_pixel(third_color_set)
+    packed_stream_advance = change_var(
+        third_pixel_tail, "encode progress", _num(2)
+    )
+
+    graph.chain(packed_a_set, [
+        packed_b_set, first_color_set, first_pixel,
+    ])
+    graph.chain(first_pixel_tail, [second_color_set, second_pixel])
+    graph.chain(second_pixel_tail, [third_color_set, third_pixel])
+    graph.chain(third_pixel_tail, [packed_stream_advance])
+    graph.substack(packed_loop, "SUBSTACK", packed_a_set)
+    graph.substack(packed_or_color_if, "SUBSTACK", packed_loop)
+
     palette_index = add_expr(
-        draw_if, variable(draw_if, "token color"), 1
+        packed_or_color_if, variable(packed_or_color_if, "token color"), 1
     )
     palette_item = graph.reporter(
-        "data_itemoflist", draw_if,
+        "data_itemoflist", packed_or_color_if,
         fields={"LIST": ["color palette", color_palette_list_id]},
         inputs={"INDEX": _reporter_input(palette_index)},
     )
     set_color = graph.add(
-        "pen_setPenColorToColor", parent=draw_if,
+        "pen_setPenColorToColor", parent=packed_or_color_if,
         inputs={"COLOR": _reporter_input(palette_item, 9, "#000000")},
     )
     pen_down = graph.add("pen_penDown", parent=set_color)
@@ -2098,8 +2318,9 @@ def _build_color16_play_frame_procedure(
         "motion_changexby", parent=pen_up,
         inputs={"DX": _reporter_input(_arg(graph, pen_up, "pixel"))},
     )
-    graph.substack(draw_if, "SUBSTACK2", set_color)
+    graph.substack(packed_or_color_if, "SUBSTACK2", set_color)
     graph.chain(set_color, [pen_down, draw_move, pen_up, advance_x])
+    graph.substack(draw_if, "SUBSTACK2", packed_or_color_if)
 
     row_progress_add = change_var(
         draw_if, "row progress",
@@ -2724,6 +2945,9 @@ def _make_project(
             "token code": _uid(),
             "token color": _uid(),
             "run length": _uid(),
+            "packed a": _uid(),
+            "packed b": _uid(),
+            "packed color": _uid(),
         })
         alphabet_list_id = _uid()
         palette_list_id = _uid()
