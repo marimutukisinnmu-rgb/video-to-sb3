@@ -2166,8 +2166,8 @@ def _build_color16_play_frame_procedure(
     next_digit = change_var(
         continuation_if, "encode progress", _num(1)
     )
-    graph.chain(updated_length_set, [
-        continuation_if, next_multiplier_set, next_digit,
+    graph.chain(extension_digit_set, [
+        updated_length_set, continuation_if, next_multiplier_set, next_digit,
     ])
     graph.substack(extension_loop, "SUBSTACK", extension_digit_set)
     graph.chain(extended_length_set, [
