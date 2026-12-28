@@ -396,11 +396,15 @@ def _encode_color16_rows(
             encoded.append(symbols[run_length - 3])
         else:
             extra = run_length - 66
-            encoded.extend((
-                symbols[63],
-                symbols[extra // 64],
-                symbols[extra % 64],
-            ))
+            encoded.append(symbols[63])
+            while True:
+                digit = extra & 0x1F
+                extra >>= 5
+                if extra:
+                    digit |= 0x20
+                encoded.append(symbols[digit])
+                if not extra:
+                    break
 
     for y, row in enumerate(rows):
         values = row.tolist() if hasattr(row, "tolist") else row
@@ -475,9 +479,11 @@ def _decode_color16_frame_record(
     height: int,
     previous_rows: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], bool]:
-    """Decode C016/E016 color records."""
-    is_keyframe = code.startswith("C016")
-    if not is_keyframe and not code.startswith("E016"):
+    """Decode legacy C016/E016 and variable-length C017/E017 color records."""
+    magic = code[:4]
+    is_keyframe = magic in {"C016", "C017"}
+    is_legacy_fixed_length = magic in {"C016", "E016"}
+    if magic not in {"C016", "E016", "C017", "E017"}:
         raise PenSB3Error("カラー16色レコードのヘッダーがありません。")
     if not is_keyframe and (
         previous_rows is None or len(previous_rows) != height
@@ -510,8 +516,22 @@ def _decode_color16_frame_record(
                 length_code = read_symbol()
                 if length_code < 63:
                     run_length = 3 + length_code
-                else:
+                elif is_legacy_fixed_length:
                     run_length = 66 + read_symbol() * 64 + read_symbol()
+                else:
+                    extra = 0
+                    shift = 0
+                    terminated = False
+                    for _ in range(7):
+                        digit = read_symbol()
+                        extra |= (digit & 0x1F) << shift
+                        if digit < 32:
+                            terminated = True
+                            break
+                        shift += 5
+                    if not terminated:
+                        raise PenSB3Error("カラー16色レコードの可変長ラン長が不正です。")
+                    run_length = 66 + extra
 
                 if token_code == COLOR16_PACKED:
                     if (
@@ -790,8 +810,9 @@ def encode_pen_frame_record(
 ) -> tuple[str, Any]:
     """Encode a full or temporal-delta Pen frame using the selected compact codec.
 
-    color16 uses C016/E016 with an adaptive 16-color palette. The legacy
-    three-tone/ordered path uses F001/D001, and bw uses B001.
+    color16 writes C017/E017 variable-length runs with an adaptive 16-color
+    palette. C016/E016 records remain readable. The legacy three-tone/ordered
+    path uses F001/D001, and bw uses B001.
     """
 
     if palette == "color16":
@@ -813,8 +834,8 @@ def encode_pen_frame_record(
                 rows, out_width, previous_rows=previous_rows
             )
             if len(delta_body) < len(full_body):
-                return "E016" + delta_body, rows
-        return "C016" + full_body, rows
+                return "E017" + delta_body, rows
+        return "C017" + full_body, rows
 
     rows, out_width, out_height = _quantize_rgb(
         rgb, width, height, palette=palette, threshold=threshold, scale=scale
@@ -875,7 +896,7 @@ def decode_pen_frame_record(
     previous_rows: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], bool]:
     """Decode compact monochrome, F000/D000, and untagged legacy records."""
-    if code.startswith(("C016", "E016")):
+    if code.startswith(("C016", "E016", "C017", "E017")):
         return _decode_color16_frame_record(code, width, height, previous_rows)
     if code.startswith("B001"):
         return _decode_bw_compact_frame(code, width, height), True
@@ -1837,7 +1858,7 @@ def _build_color16_play_frame_procedure(
     *,
     top_y: int,
 ) -> tuple[str, list[str]]:
-    """Build a Scratch-native decoder for C016/E016 adaptive 16-color runs."""
+    """Build a Scratch-native decoder for C017/E017 variable-length 16-color runs."""
     definition, _prototype, arg_ids = _add_procedure_header(
         graph, "draw frame width %s height %s pixel %s code %s",
         ["width", "height", "pixel", "code"], warp=True, top_level=True,
@@ -2062,31 +2083,94 @@ def _build_color16_play_frame_procedure(
     graph.chain(short_length_set, [short_advance])
     graph.substack(long_length_if, "SUBSTACK2", short_length_set)
 
-    high_index = add_expr(
-        long_length_if, variable(long_length_if, "encode progress"), 3
+    # C017/E017 use a little-endian 5-bit varint. Bit 5 means another
+    # symbol follows; the remaining five bits extend the run length.
+    extended_length_set = set_var(long_length_if, "run length", _num(66))
+    multiplier_set = set_var(
+        extended_length_set, "length multiplier", _num(1)
     )
-    high_value = alphabet_index(long_length_if, high_index)
-    low_index = add_expr(
-        long_length_if, variable(long_length_if, "encode progress"), 4
+    continuation_set = set_var(
+        multiplier_set, "length continuation", _num(1)
     )
-    low_value = alphabet_index(long_length_if, low_index)
-    high_times_64 = multiply_expr(long_length_if, high_value, 64)
-    high_low = graph.reporter(
-        "operator_add", long_length_if,
-        inputs={"NUM1": _reporter_input(high_times_64),
-                "NUM2": _reporter_input(low_value)},
+    extension_start = change_var(
+        continuation_set, "encode progress", _num(3)
     )
-    extended_length = graph.reporter(
-        "operator_add", long_length_if,
-        inputs={"NUM1": _num(66), "NUM2": _reporter_input(high_low)},
+
+    extension_loop = graph.add(
+        "control_repeat_until", parent=extension_start,
+        inputs={"CONDITION": [2, "pending"]},
     )
-    extended_length_set = set_var(
-        long_length_if, "run length", _reporter_input(extended_length)
+    extension_finished = equals_expr(
+        extension_loop, variable(extension_loop, "length continuation"), 0
     )
-    extended_advance = change_var(
-        long_length_if, "encode progress", _num(5)
+    graph.data[extension_loop]["inputs"]["CONDITION"] = [2, extension_finished]
+
+    extension_digit = alphabet_index(
+        extension_loop, variable(extension_loop, "encode progress")
     )
-    graph.chain(extended_length_set, [extended_advance])
+    extension_digit_set = set_var(
+        extension_loop, "token code", _reporter_input(extension_digit)
+    )
+    digit_payload = graph.reporter(
+        "operator_mod", extension_digit_set,
+        inputs={
+            "NUM1": _reporter_input(variable(extension_digit_set, "token code")),
+            "NUM2": _num(32),
+        },
+    )
+    weighted_payload = graph.reporter(
+        "operator_multiply", extension_digit_set,
+        inputs={
+            "NUM1": _reporter_input(digit_payload),
+            "NUM2": _reporter_input(variable(extension_digit_set, "length multiplier")),
+        },
+    )
+    updated_length = graph.reporter(
+        "operator_add", extension_digit_set,
+        inputs={
+            "NUM1": _reporter_input(variable(extension_digit_set, "run length")),
+            "NUM2": _reporter_input(weighted_payload),
+        },
+    )
+    updated_length_set = set_var(
+        extension_digit_set, "run length", _reporter_input(updated_length)
+    )
+
+    continuation_if = graph.add(
+        "control_if_else", parent=updated_length_set,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    digit_has_more = graph.reporter(
+        "operator_gt", continuation_if,
+        inputs={
+            "OPERAND1": _reporter_input(variable(continuation_if, "token code")),
+            "OPERAND2": _num(31),
+        },
+    )
+    graph.data[continuation_if]["inputs"]["CONDITION"] = [2, digit_has_more]
+    continuation_true = set_var(
+        continuation_if, "length continuation", _num(1)
+    )
+    continuation_false = set_var(
+        continuation_if, "length continuation", _num(0)
+    )
+    graph.substack(continuation_if, "SUBSTACK", continuation_true)
+    graph.substack(continuation_if, "SUBSTACK2", continuation_false)
+
+    next_multiplier = multiply_expr(
+        continuation_if, variable(continuation_if, "length multiplier"), 32
+    )
+    next_multiplier_set = set_var(
+        continuation_if, "length multiplier", _reporter_input(next_multiplier)
+    )
+    next_digit = change_var(
+        continuation_if, "encode progress", _num(1)
+    )
+    graph.chain(updated_length_set, [
+        continuation_if, next_multiplier_set, next_digit,
+    ])
+    graph.substack(extension_loop, "SUBSTACK", extension_digit_set)
+    graph.chain(extension_start, [extension_loop])
     graph.substack(long_length_if, "SUBSTACK", extended_length_set)
     graph.chain(escape_token_set, [packed_token_if, escape_code_set, long_length_if])
 
@@ -2998,6 +3082,8 @@ def _make_project(
             "token code": _uid(),
             "token color": _uid(),
             "run length": _uid(),
+            "length multiplier": _uid(),
+            "length continuation": _uid(),
             "packed a": _uid(),
             "packed b": _uid(),
             "packed color": _uid(),
@@ -3087,6 +3173,8 @@ def _make_project(
             variable_ids["token code"]: ["token code", 0],
             variable_ids["token color"]: ["token color", 0],
             variable_ids["run length"]: ["run length", 1],
+            variable_ids["length multiplier"]: ["length multiplier", 1],
+            variable_ids["length continuation"]: ["length continuation", 0],
         })
     elif compact_codec:
         stage["variables"].update({

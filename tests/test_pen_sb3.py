@@ -153,8 +153,8 @@ class Color16EncodingTests(unittest.TestCase):
             bytes(changed), width, height, palette="color16", scale=1,
             previous_rows=previous_rows, color_palette=palette, color_lookup=lookup,
         )
-        self.assertTrue(first.startswith("C016"))
-        self.assertTrue(second.startswith("E016"))
+        self.assertTrue(first.startswith("C017"))
+        self.assertTrue(second.startswith("E017"))
         restored, is_keyframe = decode_pen_frame_record(
             second, width, height,
             previous_rows=previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows,
@@ -172,11 +172,44 @@ class Color16EncodingTests(unittest.TestCase):
             rgb, 140, 2, palette="color16", scale=1,
             color_palette=palette, color_lookup=lookup,
         )
-        self.assertTrue(code.startswith("C016"))
+        self.assertTrue(code.startswith("C017"))
         decoded, keyframe = decode_pen_frame_record(code, 140, 2)
         expected = rows.tolist() if hasattr(rows, "tolist") else rows
         self.assertTrue(keyframe)
         self.assertEqual(decoded, expected)
+
+    def test_color16_varint_run_length_boundaries_round_trip(self):
+        palette = [(index * 16 + 8, 8, 8) for index in range(16)]
+        lookup = _build_color16_lookup(palette)
+        for run_length in (66, 97, 98, 140, 1090):
+            with self.subTest(run_length=run_length):
+                rgb = bytes(palette[5]) * run_length
+                code, rows = encode_pen_frame_record(
+                    rgb, run_length, 1, palette="color16", scale=1,
+                    color_palette=palette, color_lookup=lookup,
+                )
+                self.assertTrue(code.startswith("C017"))
+                decoded, is_keyframe = decode_pen_frame_record(
+                    code, run_length, 1
+                )
+                expected = rows.tolist() if hasattr(rows, "tolist") else rows
+                self.assertTrue(is_keyframe)
+                self.assertEqual(decoded, expected)
+
+    def test_color16_legacy_c016_fixed_extension_still_decodes(self):
+        width = 140
+        legacy_body = "".join((
+            BW_COMPACT_ALPHABET[63],  # escape
+            BW_COMPACT_ALPHABET[6],   # palette index 5 + 1
+            BW_COMPACT_ALPHABET[63],  # fixed-length extension marker
+            BW_COMPACT_ALPHABET[1],   # high base-64 digit
+            BW_COMPACT_ALPHABET[10],  # low base-64 digit
+        ))
+        decoded, is_keyframe = decode_pen_frame_record(
+            "C016" + legacy_body, width, 1
+        )
+        self.assertTrue(is_keyframe)
+        self.assertEqual(decoded, [[5] * width])
 
     def test_color16_short_run_lengths_round_trip(self):
         palette = [(index * 16 + 8, 8, 8) for index in range(16)]
@@ -191,7 +224,7 @@ class Color16EncodingTests(unittest.TestCase):
             rgb, width, 1, palette="color16", scale=1,
             color_palette=palette, color_lookup=lookup,
         )
-        self.assertTrue(code.startswith("C016"))
+        self.assertTrue(code.startswith("C017"))
         self.assertEqual(len(code[4:]), 20)
         decoded, is_keyframe = decode_pen_frame_record(code, width, 1)
         expected = rows.tolist() if hasattr(rows, "tolist") else rows
@@ -213,7 +246,7 @@ class Color16EncodingTests(unittest.TestCase):
         )
 
         packed_marker = BW_COMPACT_ALPHABET[34] + BW_COMPACT_ALPHABET[17]
-        self.assertTrue(code.startswith("C016"))
+        self.assertTrue(code.startswith("C017"))
         self.assertIn(packed_marker, code[4:])
         self.assertLess(len(code[4:]), width)
         decoded, is_keyframe = decode_pen_frame_record(code, width, 1)
@@ -247,7 +280,7 @@ class Color16EncodingTests(unittest.TestCase):
         expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
         packed_marker = BW_COMPACT_ALPHABET[34] + BW_COMPACT_ALPHABET[17]
 
-        self.assertTrue(second.startswith("E016"))
+        self.assertTrue(second.startswith("E017"))
         self.assertIn(packed_marker, second[4:])
         decoded, is_keyframe = decode_pen_frame_record(
             second, width, 1, previous_rows=previous
@@ -271,7 +304,7 @@ class Color16EncodingTests(unittest.TestCase):
             previous_rows=previous_rows,
             color_palette=palette, color_lookup=lookup,
         )
-        self.assertTrue(second.startswith("E016"))
+        self.assertTrue(second.startswith("E017"))
         previous = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
         decoded, is_keyframe = decode_pen_frame_record(
             second, width, 1, previous_rows=previous
@@ -298,7 +331,7 @@ class Color16EncodingTests(unittest.TestCase):
             bytes(first_rgb), width, height, palette="color16", scale=1,
             color_palette=palette, color_lookup=lookup,
         )
-        self.assertTrue(first.startswith("C016"))
+        self.assertTrue(first.startswith("C017"))
 
         second_rgb = bytearray(first_rgb)
         second_rgb[5 * 3:5 * 3 + 3] = bytes(palette[7])
@@ -306,7 +339,7 @@ class Color16EncodingTests(unittest.TestCase):
             bytes(second_rgb), width, height, palette="color16", scale=1,
             previous_rows=previous_rows, color_palette=palette, color_lookup=lookup,
         )
-        self.assertTrue(second.startswith(("C016", "E016")))
+        self.assertTrue(second.startswith(("C017", "E017")))
         old_rows = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
         restored, is_keyframe = decode_pen_frame_record(
             second, width, height, previous_rows=old_rows
@@ -336,7 +369,15 @@ class Color16EncodingTests(unittest.TestCase):
             palette_entry = next(item for item in stage["lists"].values() if item[0] == "color palette")
             video_entry = next(item for item in stage["lists"].values() if item[0] == "video data")
             self.assertEqual(len(palette_entry[1]), 16)
-            self.assertTrue(video_entry[1][0].startswith("C016"))
+            self.assertTrue(video_entry[1][0].startswith("C017"))
+            stage_variable_names = {entry[0] for entry in stage["variables"].values()}
+            self.assertIn("length multiplier", stage_variable_names)
+            self.assertIn("length continuation", stage_variable_names)
+            blocks = project["targets"][1]["blocks"]
+            opcodes = {block["opcode"] for block in blocks.values()}
+            self.assertIn("operator_gt", opcodes)
+            self.assertIn("operator_mod", opcodes)
+            self.assertIn("control_repeat_until", opcodes)
             self.assertEqual(result.palette, "color16")
             _validate_project(project, 2)
 
