@@ -509,6 +509,12 @@ class Color16EncodingTests(unittest.TestCase):
             self.assertIn("operator_gt", opcodes)
             self.assertIn("operator_mod", opcodes)
             self.assertIn("control_repeat_until", opcodes)
+            self.assertIn("data_replaceitemoflist", opcodes)
+            self.assertIn("operator_lt", opcodes)
+            self.assertIn("packed palette", {entry[0] for entry in stage["lists"].values()})
+            stage_variable_names = {entry[0] for entry in stage["variables"].values()}
+            self.assertIn("packed map count", stage_variable_names)
+            self.assertIn("packed map index", stage_variable_names)
             self.assertEqual(result.palette, "color16")
             _validate_project(project, 2)
 

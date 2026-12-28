@@ -460,13 +460,16 @@ def _encode_color16_rows(
         mode: tuple[int, int, int, int],
         palette_map: list[int],
     ) -> None:
-        token_code, bits_per_pixel, _max_colors, pixels_per_symbol = mode
+        token_code, bits_per_pixel, max_colors, pixels_per_symbol = mode
         encoded.extend((symbols[COLOR16_ESCAPE], symbols[token_code]))
         append_run_length(pixel_count)
 
         if bits_per_pixel < 4:
             # Store the local-to-global palette table as raw 4-bit palette IDs.
             encoded.extend(symbols[color] for color in palette_map)
+            encoded.extend(
+                symbols[0] for _ in range(max_colors - len(palette_map))
+            )
             local_lookup = {color: index for index, color in enumerate(palette_map)}
             for offset in range(start, start + pixel_count, pixels_per_symbol):
                 packed = 0
@@ -555,7 +558,7 @@ def _encode_color16_rows(
                     )
                     candidate_cost = (
                         2 + run_length_symbol_count(packed_pixels)
-                        + len(palette_map) + payload_symbols + suffix_cost
+                        + max_colors + payload_symbols + suffix_cost
                     )
                     if candidate_cost < original_rle_cost and (
                         best_candidate is None
@@ -2000,10 +2003,11 @@ def _build_color16_play_frame_procedure(
     variable_ids: dict[str, str],
     alphabet_list_id: str,
     color_palette_list_id: str,
+    packed_palette_list_id: str,
     *,
     top_y: int,
 ) -> tuple[str, list[str]]:
-    """Build a Scratch-native decoder for C017/E017 variable-length 16-color runs."""
+    """Build a Scratch-native decoder for C017/E017 variable-bit-depth color runs."""
     definition, _prototype, arg_ids = _add_procedure_header(
         graph, "draw frame width %s height %s pixel %s code %s",
         ["width", "height", "pixel", "code"], warp=True, top_level=True,
@@ -2171,22 +2175,31 @@ def _build_color16_play_frame_procedure(
         escape_if, variable(escape_if, "encode progress"), 1
     )
     escape_token_code = alphabet_index(escape_if, escape_token_index)
-    escape_token = subtract_expr(escape_if, escape_token_code, 1)
     escape_token_set = set_var(
-        escape_if, "token code", _reporter_input(escape_token)
+        escape_if, "token code", _reporter_input(escape_token_code)
     )
 
     packed_token_if = graph.add(
         "control_if_else", parent=escape_token_set,
         inputs={"CONDITION": [2, "pending"]},
     )
-    is_packed_token = equals_expr(
-        packed_token_if, variable(packed_token_if, "token code"),
-        COLOR16_PACKED,
+    is_packed_token = graph.reporter(
+        "operator_gt", packed_token_if,
+        inputs={
+            "OPERAND1": _reporter_input(variable(packed_token_if, "token code")),
+            "OPERAND2": _num(COLOR16_SKIP),
+        },
     )
     graph.data[packed_token_if]["inputs"]["CONDITION"] = [2, is_packed_token]
+    packed_sentinel = graph.reporter(
+        "operator_subtract", packed_token_if,
+        inputs={
+            "NUM1": _num(15),
+            "NUM2": _reporter_input(variable(packed_token_if, "token code")),
+        },
+    )
     packed_color_set = set_var(
-        packed_token_if, "token color", _num(-2)
+        packed_token_if, "token color", _reporter_input(packed_sentinel)
     )
     normal_escape_color = subtract_expr(
         packed_token_if, variable(packed_token_if, "token code"), 1
@@ -2322,6 +2335,75 @@ def _build_color16_play_frame_procedure(
     graph.substack(long_length_if, "SUBSTACK", extended_length_set)
     graph.chain(escape_token_set, [packed_token_if, escape_code_set, long_length_if])
 
+    # Local-palette modes carry 2, 4, or 8 palette indices before pixel data.
+    local_palette_if = graph.add(
+        "control_if", parent=long_length_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    needs_local_palette = graph.reporter(
+        "operator_lt", local_palette_if,
+        inputs={
+            "OPERAND1": _reporter_input(variable(local_palette_if, "token color")),
+            "OPERAND2": _num(-2),
+        },
+    )
+    graph.data[local_palette_if]["inputs"]["CONDITION"] = [2, needs_local_palette]
+
+    map_count_reset = set_var(local_palette_if, "packed map count", _num(0))
+    one_bit_if = graph.add(
+        "control_if_else", parent=map_count_reset,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_one_bit = equals_expr(one_bit_if, variable(one_bit_if, "token color"), -3)
+    graph.data[one_bit_if]["inputs"]["CONDITION"] = [2, is_one_bit]
+    map_count_two = set_var(one_bit_if, "packed map count", _num(2))
+
+    two_bit_if = graph.add(
+        "control_if_else", parent=one_bit_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_two_bit = equals_expr(two_bit_if, variable(two_bit_if, "token color"), -4)
+    graph.data[two_bit_if]["inputs"]["CONDITION"] = [2, is_two_bit]
+    map_count_four = set_var(two_bit_if, "packed map count", _num(4))
+
+    three_bit_if = graph.add(
+        "control_if", parent=two_bit_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_three_bit = equals_expr(three_bit_if, variable(three_bit_if, "token color"), -5)
+    graph.data[three_bit_if]["inputs"]["CONDITION"] = [2, is_three_bit]
+    map_count_eight = set_var(three_bit_if, "packed map count", _num(8))
+
+    graph.substack(one_bit_if, "SUBSTACK", map_count_two)
+    graph.substack(one_bit_if, "SUBSTACK2", two_bit_if)
+    graph.substack(two_bit_if, "SUBSTACK", map_count_four)
+    graph.substack(two_bit_if, "SUBSTACK2", three_bit_if)
+    graph.substack(three_bit_if, "SUBSTACK", map_count_eight)
+
+    map_index_reset = set_var(local_palette_if, "packed map index", _num(1))
+    map_loop = graph.add("control_repeat", parent=map_index_reset)
+    graph.data[map_loop]["inputs"]["TIMES"] = _reporter_input(
+        variable(map_loop, "packed map count"), 6, "0"
+    )
+    map_symbol = alphabet_index(map_loop, variable(map_loop, "encode progress"))
+    map_replace = graph.add(
+        "data_replaceitemoflist", parent=map_loop,
+        fields={"LIST": ["packed palette", packed_palette_list_id]},
+        inputs={
+            "INDEX": _reporter_input(variable(map_loop, "packed map index")),
+            "ITEM": _reporter_input(map_symbol),
+        },
+    )
+    map_stream_advance = change_var(map_replace, "encode progress", _num(1))
+    map_index_advance = change_var(
+        map_stream_advance, "packed map index", _num(1)
+    )
+    graph.chain(map_replace, [map_stream_advance, map_index_advance])
+    graph.substack(map_loop, "SUBSTACK", map_replace)
+    graph.chain(map_count_reset, [one_bit_if, map_index_reset, map_loop])
+    graph.substack(local_palette_if, "SUBSTACK", map_count_reset)
+    graph.chain(long_length_if, [local_palette_if])
+
     # Non-escaped symbols decode to one or two pixels.
     direct_color_division = graph.reporter(
         "operator_divide", escape_if,
@@ -2386,8 +2468,12 @@ def _build_color16_play_frame_procedure(
         "control_if_else", parent=draw_if,
         inputs={"CONDITION": [2, "pending"]},
     )
-    is_packed = equals_expr(
-        packed_or_color_if, variable(packed_or_color_if, "token color"), -2
+    is_packed = graph.reporter(
+        "operator_lt", packed_or_color_if,
+        inputs={
+            "OPERAND1": _reporter_input(variable(packed_or_color_if, "token color")),
+            "OPERAND2": _num(-1),
+        },
     )
     graph.data[packed_or_color_if]["inputs"]["CONDITION"] = [2, is_packed]
 
@@ -2518,7 +2604,120 @@ def _build_color16_play_frame_procedure(
     graph.chain(second_pixel_tail, [third_color_set, third_pixel])
     graph.chain(third_pixel_tail, [packed_stream_advance])
     graph.substack(packed_loop, "SUBSTACK", packed_a_set)
-    graph.substack(packed_or_color_if, "SUBSTACK", packed_loop)
+
+    def build_local_palette_loop(
+        parent: str,
+        *,
+        group_size: int,
+        divisors: tuple[int, ...],
+        modulus: int,
+    ) -> str:
+        loop = graph.add("control_repeat", parent=parent)
+        group_count = graph.reporter(
+            "operator_divide", parent,
+            inputs={
+                "NUM1": _reporter_input(variable(parent, "run length")),
+                "NUM2": _num(group_size),
+            },
+        )
+        graph.data[loop]["inputs"]["TIMES"] = _reporter_input(group_count, 6, "1")
+        symbol_index = alphabet_index(loop, variable(loop, "encode progress"))
+        symbol_set = set_var(loop, "packed a", _reporter_input(symbol_index))
+        current = symbol_set
+
+        for divisor in divisors:
+            divided = graph.reporter(
+                "operator_divide", current,
+                inputs={
+                    "NUM1": _reporter_input(variable(current, "packed a")),
+                    "NUM2": _num(divisor),
+                },
+            )
+            floored = graph.reporter(
+                "operator_mathop", current,
+                fields={"OPERATOR": ["floor", None]},
+                inputs={"NUM": _reporter_input(divided)},
+            )
+            local_index = graph.reporter(
+                "operator_mod", current,
+                inputs={
+                    "NUM1": _reporter_input(floored),
+                    "NUM2": _num(modulus),
+                },
+            )
+            map_index = add_expr(current, local_index, 1)
+            mapped_color = graph.reporter(
+                "data_itemoflist", current,
+                fields={"LIST": ["packed palette", packed_palette_list_id]},
+                inputs={"INDEX": _reporter_input(map_index)},
+            )
+            color_set = set_var(
+                current, "packed color", _reporter_input(mapped_color)
+            )
+            pixel_block, pixel_tail = append_packed_pixel(color_set)
+            graph.chain(current, [color_set, pixel_block])
+            current = pixel_tail
+
+        stream_advance = change_var(current, "encode progress", _num(1))
+        graph.chain(current, [stream_advance])
+        graph.substack(loop, "SUBSTACK", symbol_set)
+        return loop
+
+    one_bit_loop = build_local_palette_loop(
+        packed_or_color_if,
+        group_size=6, divisors=(32, 16, 8, 4, 2, 1), modulus=2,
+    )
+    two_bit_loop = build_local_palette_loop(
+        packed_or_color_if,
+        group_size=3, divisors=(16, 4, 1), modulus=4,
+    )
+    three_bit_loop = build_local_palette_loop(
+        packed_or_color_if,
+        group_size=2, divisors=(8, 1), modulus=8,
+    )
+
+    packed_mode_if = graph.add(
+        "control_if_else", parent=packed_or_color_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_full_palette_pack = equals_expr(
+        packed_mode_if, variable(packed_mode_if, "token color"), -2
+    )
+    graph.data[packed_mode_if]["inputs"]["CONDITION"] = [2, is_full_palette_pack]
+
+    one_bit_mode_if = graph.add(
+        "control_if_else", parent=packed_mode_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_one_bit_mode = equals_expr(
+        one_bit_mode_if, variable(one_bit_mode_if, "token color"), -3
+    )
+    graph.data[one_bit_mode_if]["inputs"]["CONDITION"] = [2, is_one_bit_mode]
+    two_bit_mode_if = graph.add(
+        "control_if_else", parent=one_bit_mode_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_two_bit_mode = equals_expr(
+        two_bit_mode_if, variable(two_bit_mode_if, "token color"), -4
+    )
+    graph.data[two_bit_mode_if]["inputs"]["CONDITION"] = [2, is_two_bit_mode]
+    three_bit_mode_if = graph.add(
+        "control_if", parent=two_bit_mode_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    is_three_bit_mode = equals_expr(
+        three_bit_mode_if, variable(three_bit_mode_if, "token color"), -5
+    )
+    graph.data[three_bit_mode_if]["inputs"]["CONDITION"] = [2, is_three_bit_mode]
+
+    graph.substack(three_bit_mode_if, "SUBSTACK", three_bit_loop)
+    graph.substack(two_bit_mode_if, "SUBSTACK", two_bit_loop)
+    graph.substack(two_bit_mode_if, "SUBSTACK2", three_bit_mode_if)
+    graph.substack(one_bit_mode_if, "SUBSTACK", one_bit_loop)
+    graph.substack(one_bit_mode_if, "SUBSTACK2", two_bit_mode_if)
+    graph.substack(packed_mode_if, "SUBSTACK", packed_loop)
+    graph.substack(packed_mode_if, "SUBSTACK2", one_bit_mode_if)
+    graph.substack(packed_or_color_if, "SUBSTACK", packed_mode_if)
 
     palette_index = add_expr(
         packed_or_color_if, variable(packed_or_color_if, "token color"), 1
@@ -3235,13 +3434,18 @@ def _make_project(
             "packed a": _uid(),
             "packed b": _uid(),
             "packed color": _uid(),
+            "packed map count": _uid(),
+            "packed map index": _uid(),
         })
         alphabet_list_id = _uid()
         palette_list_id = _uid()
+        packed_palette_list_id = _uid()
         lists[alphabet_list_id] = ["codec alphabet", list(BW_COMPACT_ALPHABET)]
         lists[palette_list_id] = ["color palette", color_palette]
+        lists[packed_palette_list_id] = ["packed palette", [0] * 8]
         draw_definition, draw_arg_ids = _build_color16_play_frame_procedure(
-            graph, variable_ids, alphabet_list_id, palette_list_id, top_y=30
+            graph, variable_ids, alphabet_list_id, palette_list_id,
+            packed_palette_list_id, top_y=30
         )
     elif compact_codec:
         variable_ids.update({
@@ -3323,6 +3527,11 @@ def _make_project(
             variable_ids["run length"]: ["run length", 1],
             variable_ids["length multiplier"]: ["length multiplier", 1],
             variable_ids["length continuation"]: ["length continuation", 0],
+            variable_ids["packed a"]: ["packed a", 0],
+            variable_ids["packed b"]: ["packed b", 0],
+            variable_ids["packed color"]: ["packed color", 0],
+            variable_ids["packed map count"]: ["packed map count", 0],
+            variable_ids["packed map index"]: ["packed map index", 1],
         })
     elif compact_codec:
         stage["variables"].update({
