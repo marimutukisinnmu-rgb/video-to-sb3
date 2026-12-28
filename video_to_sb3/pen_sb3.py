@@ -2170,6 +2170,9 @@ def _build_color16_play_frame_procedure(
         continuation_if, next_multiplier_set, next_digit,
     ])
     graph.substack(extension_loop, "SUBSTACK", extension_digit_set)
+    graph.chain(extended_length_set, [
+        multiplier_set, continuation_set, extension_start,
+    ])
     graph.chain(extension_start, [extension_loop])
     graph.substack(long_length_if, "SUBSTACK", extended_length_set)
     graph.chain(escape_token_set, [packed_token_if, escape_code_set, long_length_if])

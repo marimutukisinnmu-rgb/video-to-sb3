@@ -199,7 +199,7 @@ class Color16EncodingTests(unittest.TestCase):
     def test_color16_legacy_c016_fixed_extension_still_decodes(self):
         width = 140
         legacy_body = "".join((
-            BW_COMPACT_ALPHABET[63],  # escape
+            BW_COMPACT_ALPHABET[34],  # COLOR16 escape
             BW_COMPACT_ALPHABET[6],   # palette index 5 + 1
             BW_COMPACT_ALPHABET[63],  # fixed-length extension marker
             BW_COMPACT_ALPHABET[1],   # high base-64 digit
