@@ -419,6 +419,33 @@ class Color16EncodingTests(unittest.TestCase):
         self.assertFalse(is_keyframe)
         self.assertEqual(decoded, expected)
 
+    def test_color16_identical_frame_uses_compact_repeat_marker(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        width = 120
+        rgb = b"".join(bytes(palette[index % 2]) for index in range(width))
+        first, previous_rows = encode_pen_frame_record(
+            rgb, width, 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+        second, current_rows = encode_pen_frame_record(
+            rgb, width, 1, palette="color16", scale=1,
+            previous_rows=previous_rows,
+            color_palette=palette, color_lookup=lookup,
+        )
+        self.assertTrue(first.startswith("C017"))
+        self.assertEqual(second, "R017")
+        previous = previous_rows.tolist() if hasattr(previous_rows, "tolist") else previous_rows
+        expected = current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows
+        decoded, is_keyframe = decode_pen_frame_record(
+            second, width, 1, previous_rows=previous
+        )
+        self.assertFalse(is_keyframe)
+        self.assertEqual(decoded, expected)
+
     def test_color16_delta_short_skip_run_round_trip(self):
         palette = [(index * 16 + 8, 8, 8) for index in range(16)]
         lookup = _build_color16_lookup(palette)
@@ -501,6 +528,7 @@ class Color16EncodingTests(unittest.TestCase):
             video_entry = next(item for item in stage["lists"].values() if item[0] == "video data")
             self.assertEqual(len(palette_entry[1]), 16)
             self.assertTrue(video_entry[1][0].startswith("C017"))
+            self.assertEqual(video_entry[1][1], "R017")
             stage_variable_names = {entry[0] for entry in stage["variables"].values()}
             self.assertIn("length multiplier", stage_variable_names)
             self.assertIn("length continuation", stage_variable_names)
@@ -511,6 +539,7 @@ class Color16EncodingTests(unittest.TestCase):
             self.assertIn("control_repeat_until", opcodes)
             self.assertIn("data_replaceitemoflist", opcodes)
             self.assertIn("operator_lt", opcodes)
+            self.assertIn("operator_not", opcodes)
             self.assertIn("packed palette", {entry[0] for entry in stage["lists"].values()})
             stage_variable_names = {entry[0] for entry in stage["variables"].values()}
             self.assertIn("packed map count", stage_variable_names)

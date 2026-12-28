@@ -601,8 +601,17 @@ def _decode_color16_frame_record(
     height: int,
     previous_rows: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], bool]:
-    """Decode legacy C016/E016 and variable-length C017/E017 color records."""
+    """Decode color records, including the compact identical-frame marker."""
     magic = code[:4]
+    if magic == "R017":
+        if code != "R017":
+            raise PenSB3Error("同一フレーム参照レコードに余分なデータがあります。")
+        if previous_rows is None or len(previous_rows) != height or any(
+            len(row) != width for row in previous_rows
+        ):
+            raise PenSB3Error("同一フレームを復元するには直前フレームが必要です。")
+        return [[int(value) for value in row] for row in previous_rows], False
+
     is_keyframe = magic in {"C016", "C017"}
     is_legacy_fixed_length = magic in {"C016", "E016"}
     if magic not in {"C016", "E016", "C017", "E017"}:
@@ -977,6 +986,15 @@ def encode_pen_frame_record(
                 len(previous_rows[y]) != out_width for y in range(out_height)
             ):
                 raise PenSB3Error("差分元フレームのサイズが一致しません。")
+            if not force_keyframe:
+                comparison = rows == previous_rows
+                identical = (
+                    bool(comparison.all())
+                    if hasattr(comparison, "all")
+                    else bool(comparison)
+                )
+                if identical:
+                    return "R017", rows
         full_body = _encode_color16_rows(rows, out_width)
         if previous_rows is not None and not force_keyframe:
             delta_body = _encode_color16_rows(
@@ -1045,7 +1063,7 @@ def decode_pen_frame_record(
     previous_rows: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], bool]:
     """Decode compact monochrome, F000/D000, and untagged legacy records."""
-    if code.startswith(("C016", "E016", "C017", "E017")):
+    if code.startswith(("C016", "E016", "C017", "E017", "R017")):
         return _decode_color16_frame_record(code, width, height, previous_rows)
     if code.startswith("B001"):
         return _decode_bw_compact_frame(code, width, height), True
@@ -2071,8 +2089,32 @@ def _build_color16_play_frame_procedure(
             inputs={"NUM1": _reporter_input(item_number), "NUM2": _num(1)},
         )
 
-    clear_if = graph.add(
+    skip_repeat_if = graph.add(
         "control_if", parent=definition,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    repeat_code_char = graph.reporter(
+        "operator_letter_of", skip_repeat_if,
+        inputs={
+            "STRING": _reporter_input(_arg(graph, skip_repeat_if, "code"), 10, ""),
+            "LETTER": _num(1),
+        },
+    )
+    is_repeat_frame = graph.reporter(
+        "operator_equals", skip_repeat_if,
+        inputs={
+            "OPERAND1": _reporter_input(repeat_code_char, 10, "R"),
+            "OPERAND2": _num("R", 10),
+        },
+    )
+    not_repeat_frame = graph.reporter(
+        "operator_not", skip_repeat_if,
+        inputs={"OPERAND": [2, is_repeat_frame]},
+    )
+    graph.data[skip_repeat_if]["inputs"]["CONDITION"] = [2, not_repeat_frame]
+
+    clear_if = graph.add(
+        "control_if", parent=skip_repeat_if,
         inputs={"CONDITION": [2, "pending"]},
     )
     code_for_mode = _arg(graph, clear_if, "code")
@@ -2803,7 +2845,8 @@ def _build_color16_play_frame_procedure(
     graph.chain(progress_set, [goto])
     graph.chain(pen_size, [progress_set])
     graph.chain(clear_if, [pen_size])
-    graph.chain(definition, [clear_if])
+    graph.substack(skip_repeat_if, "SUBSTACK", clear_if)
+    graph.chain(definition, [skip_repeat_if])
     return definition, arg_ids
 
 
