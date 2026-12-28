@@ -556,9 +556,10 @@ def _encode_color16_rows(
                     suffix_cost = rle_symbol_count(
                         values, previous_values, x + packed_pixels, segment_end
                     )
+                    map_metadata_symbols = max_colors if bits_per_pixel < 4 else 0
                     candidate_cost = (
                         2 + run_length_symbol_count(packed_pixels)
-                        + max_colors + payload_symbols + suffix_cost
+                        + map_metadata_symbols + payload_symbols + suffix_cost
                     )
                     if candidate_cost < original_rle_cost and (
                         best_candidate is None

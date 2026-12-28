@@ -583,7 +583,7 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertEqual(project["extensions"], ["pen"])
             self.assertEqual(project["meta"]["vm"], "16.0.1")
             stage, sprite = project["targets"]
-            self.assertEqual(len(stage["lists"]), 3)
+            self.assertEqual(len(stage["lists"]), 4)
             self.assertEqual(next(iter(stage["lists"].values()))[0], "video data")
             self.assertEqual(
                 next(item for item in stage["lists"].values() if item[0] == "codec alphabet")[1],
