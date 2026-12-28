@@ -2121,7 +2121,7 @@ def _build_color16_play_frame_procedure(
         direct_length_set, "encode progress", _num(1)
     )
     graph.chain(direct_color_set, [direct_length_set, direct_advance])
-    graph.substack(escape_if, "SUBSTACK", escape_color_set)
+    graph.substack(escape_if, "SUBSTACK", escape_token_set)
     graph.substack(escape_if, "SUBSTACK2", direct_color_set)
 
     # Token 16 means "keep the pixels already on the Pen canvas".
