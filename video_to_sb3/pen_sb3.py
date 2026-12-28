@@ -381,7 +381,7 @@ def _encode_color16_rows(
     *,
     previous_rows: Any = None,
 ) -> str:
-    """Encode color16 with RLE, temporal skips, and packed singleton spans."""
+    """Encode color16 with cost-selected RLE, temporal skips, and mixed 4-bit spans."""
     symbols = BW_COMPACT_ALPHABET
     encoded: list[str] = []
 
@@ -391,20 +391,59 @@ def _encode_color16_rows(
             return COLOR16_SKIP
         return value
 
-    def append_run_length(run_length: int) -> None:
+    def run_length_symbol_count(run_length: int) -> int:
         if run_length <= 65:
-            encoded.append(symbols[run_length - 3])
-        else:
-            extra = run_length - 66
-            encoded.append(symbols[63])
-            while True:
-                digit = extra & 0x1F
-                extra >>= 5
-                if extra:
-                    digit |= 0x20
-                encoded.append(symbols[digit])
-                if not extra:
-                    break
+            return 1
+        extra = run_length - 66
+        digit_count = 1
+        while extra >= 32:
+            extra >>= 5
+            digit_count += 1
+        return 1 + digit_count  # marker plus Varint digits
+
+    def rle_symbol_count(
+        values: Any,
+        previous_values: Any,
+        start: int,
+        end: int,
+    ) -> int:
+        count = 0
+        position = start
+        while position < end:
+            token = token_at(values, previous_values, position)
+            run_end = position + 1
+            while (
+                run_end < end
+                and token_at(values, previous_values, run_end) == token
+            ):
+                run_end += 1
+            run_length = run_end - position
+            count += (
+                1 if run_length <= 2
+                else 2 + run_length_symbol_count(run_length)
+            )
+            position = run_end
+        return count
+
+    def append_packed_span(
+        values: Any,
+        previous_values: Any,
+        start: int,
+        pixel_count: int,
+    ) -> None:
+        encoded.extend((
+            symbols[COLOR16_ESCAPE],
+            symbols[COLOR16_PACKED],
+        ))
+        append_run_length(pixel_count)
+        for offset in range(start, start + pixel_count, 3):
+            color0 = token_at(values, previous_values, offset)
+            color1 = token_at(values, previous_values, offset + 1)
+            color2 = token_at(values, previous_values, offset + 2)
+            first = (color0 << 2) | (color1 >> 2)
+            second = ((color1 & 0x03) << 4) | color2
+            encoded.append(symbols[first])
+            encoded.append(symbols[second])
 
     for y, row in enumerate(rows):
         values = row.tolist() if hasattr(row, "tolist") else row
@@ -417,18 +456,47 @@ def _encode_color16_rows(
         while x < width:
             token = token_at(values, previous_values, x)
 
-            # RLE wins for repeated colors. For a long uninterrupted sequence
-            # of one-pixel color runs, three 4-bit indices fit in two symbols.
+            # A packed span can contain any mixture of the 16 palette colors.
+            # Compare its exact symbol cost with RLE; unchanged pixels remain
+            # separate Delta Skip spans because token 16 does not fit in a nibble.
             if token != COLOR16_SKIP:
+                segment_end = x
+                while (
+                    segment_end < width
+                    and token_at(values, previous_values, segment_end) != COLOR16_SKIP
+                ):
+                    segment_end += 1
+
+                packed_pixels = ((segment_end - x) // 3) * 3
+                if packed_pixels >= COLOR16_PACK_MIN_PIXELS:
+                    original_rle_cost = rle_symbol_count(
+                        values, previous_values, x, segment_end
+                    )
+                    suffix_rle_cost = rle_symbol_count(
+                        values, previous_values, x + packed_pixels, segment_end
+                    )
+                    packed_cost = (
+                        2 + run_length_symbol_count(packed_pixels)
+                        + 2 * (packed_pixels // 3)
+                        + suffix_rle_cost
+                    )
+                    if packed_cost < original_rle_cost:
+                        append_packed_span(
+                            values, previous_values, x, packed_pixels
+                        )
+                        x += packed_pixels
+                        continue
+
+                # Preserve the old singleton optimization as a fallback: a
+                # short noisy prefix can still win even when the whole mixed
+                # segment is better represented by RLE.
                 singleton_end = x
                 singleton_count = 0
-                while singleton_end < width:
+                while singleton_end < segment_end:
                     candidate = token_at(values, previous_values, singleton_end)
-                    if candidate == COLOR16_SKIP:
-                        break
                     run_end = singleton_end + 1
                     while (
-                        run_end < width
+                        run_end < segment_end
                         and token_at(values, previous_values, run_end) == candidate
                     ):
                         run_end += 1
@@ -437,22 +505,12 @@ def _encode_color16_rows(
                     singleton_count += 1
                     singleton_end = run_end
 
-                packed_pixels = (singleton_count // 3) * 3
-                if packed_pixels >= COLOR16_PACK_MIN_PIXELS:
-                    encoded.extend((
-                        symbols[COLOR16_ESCAPE],
-                        symbols[COLOR16_PACKED],
-                    ))
-                    append_run_length(packed_pixels)
-                    for offset in range(x, x + packed_pixels, 3):
-                        color0 = token_at(values, previous_values, offset)
-                        color1 = token_at(values, previous_values, offset + 1)
-                        color2 = token_at(values, previous_values, offset + 2)
-                        first = (color0 << 2) | (color1 >> 2)
-                        second = ((color1 & 0x03) << 4) | color2
-                        encoded.append(symbols[first])
-                        encoded.append(symbols[second])
-                    x += packed_pixels
+                singleton_pixels = (singleton_count // 3) * 3
+                if singleton_pixels >= COLOR16_PACK_MIN_PIXELS:
+                    append_packed_span(
+                        values, previous_values, x, singleton_pixels
+                    )
+                    x += singleton_pixels
                     continue
 
             end = x + 1

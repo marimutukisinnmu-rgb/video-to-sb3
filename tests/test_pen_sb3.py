@@ -254,6 +254,53 @@ class Color16EncodingTests(unittest.TestCase):
         self.assertTrue(is_keyframe)
         self.assertEqual(decoded, expected)
 
+    def test_color16_packs_mixed_runs_when_smaller_than_rle(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        # Includes a repeated pair followed by many one-pixel color changes.
+        pattern = [0, 0] + list(range(1, 16)) + list(range(7))
+        width = len(pattern)
+        rgb = b"".join(bytes(palette[index]) for index in pattern)
+
+        code, rows = encode_pen_frame_record(
+            rgb, width, 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+
+        packed_marker = BW_COMPACT_ALPHABET[34] + BW_COMPACT_ALPHABET[17]
+        self.assertIn(packed_marker, code[4:])
+        self.assertLess(len(code[4:]), width)
+        decoded, is_keyframe = decode_pen_frame_record(code, width, 1)
+        expected = rows.tolist() if hasattr(rows, "tolist") else rows
+        self.assertTrue(is_keyframe)
+        self.assertEqual(decoded, expected)
+
+    def test_color16_keeps_short_repeated_runs_as_rle(self):
+        palette = [
+            (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
+            for index in range(16)
+        ]
+        lookup = _build_color16_lookup(palette)
+        pattern = [index for index in range(12) for _ in range(2)]
+        width = len(pattern)
+        rgb = b"".join(bytes(palette[index]) for index in pattern)
+
+        code, rows = encode_pen_frame_record(
+            rgb, width, 1, palette="color16", scale=1,
+            color_palette=palette, color_lookup=lookup,
+        )
+
+        packed_marker = BW_COMPACT_ALPHABET[34] + BW_COMPACT_ALPHABET[17]
+        self.assertNotIn(packed_marker, code[4:])
+        self.assertEqual(len(code[4:]), 12)
+        decoded, is_keyframe = decode_pen_frame_record(code, width, 1)
+        expected = rows.tolist() if hasattr(rows, "tolist") else rows
+        self.assertTrue(is_keyframe)
+        self.assertEqual(decoded, expected)
+
     def test_color16_packed_span_works_inside_temporal_delta(self):
         palette = [
             (index * 17, (index * 29) % 256, (255 - index * 11) % 256)
