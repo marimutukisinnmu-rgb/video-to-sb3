@@ -391,6 +391,21 @@ def _encode_color16_rows(
             return COLOR16_SKIP
         return value
 
+    def append_run_length(run_length: int) -> None:
+        if run_length <= 65:
+            encoded.append(symbols[run_length - 3])
+        else:
+            extra = run_length - 66
+            encoded.append(symbols[63])
+            while True:
+                digit = extra & 0x1F
+                extra >>= 5
+                if extra:
+                    digit |= 0x20
+                encoded.append(symbols[digit])
+                if not extra:
+                    break
+
     def run_length_symbol_count(run_length: int) -> int:
         if run_length <= 65:
             return 1
