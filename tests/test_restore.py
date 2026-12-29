@@ -70,7 +70,11 @@ class RestoreFFmpegTests(unittest.TestCase):
             root = Path(directory)
             source = root / "sample.vtsb3"
             output = root / "restored.mkv"
-            frames = make_video(source)
+            # Not make_video(): FFmpeg 6.1's FFV1 corrupts 2-pixel-wide video.
+            frames = [bytes((index, 20, 40, 255 - index, 60, 80) * 32) for index in range(6)]
+            with VTSB3Writer(source, 8, 8, fps=Fraction(30, 1), keyframe_interval=3) as writer:
+                for frame in frames:
+                    writer.write_frame(frame)
 
             result = restore_to_mkv(source, output)
             decoded = subprocess.run(

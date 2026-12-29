@@ -3861,6 +3861,7 @@ def build_pen_sb3(
     max_project_json_bytes: int | None = DEFAULT_PROJECT_JSON_LIMIT,
     progress_callback: ProgressCallback | None = None,
     gpu: bool = False,
+    max_frame_chars: int | None = None,
 ) -> PenSB3Result:
     """Build an SB3 that uses only the official Scratch Pen extension.
 
@@ -3879,6 +3880,7 @@ def build_pen_sb3(
             overwrite=overwrite, max_size_bytes=max_size_bytes,
             max_project_json_bytes=max_project_json_bytes,
             progress_callback=progress_callback, gpu=gpu,
+            max_frame_chars=max_frame_chars,
         )
     if gpu:
         raise PenSB3Error("--gpuは--palette fit専用です。")

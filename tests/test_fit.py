@@ -18,6 +18,15 @@ except ImportError:  # NumPy is optional for the other modes.
     np = None
 
 
+class LookaheadTests(unittest.TestCase):
+    @unittest.skipIf(np is None, "fitモードはNumPyが必要")
+    def test_windows_cover_every_selected_frame_in_order(self):
+        windows = list(fit_sb3._with_future(iter("abcdefghij"), 2))
+        self.assertEqual([(i, f) for i, f, _ in windows], [(0, "a"), (2, "c"), (4, "e"), (6, "g"), (8, "i")])
+        self.assertEqual(windows[0][2], ["c", "e", "g", "i"])
+        self.assertEqual(windows[-1][2], [])
+
+
 class KeyframeTests(unittest.TestCase):
     def test_keyframes_match_full_decode(self):
         frames = [bytes([i, i, i]) * 8 + bytes([0, i, 9]) * 8 for i in range(20)]
@@ -132,7 +141,11 @@ class DevicePathTests(unittest.TestCase):
         for limit in (40, 600, 3000, 3000):
             x, y = rng.integers(0, 300), rng.integers(0, 200)
             image[y:y + 90, x:x + 120] = rng.integers(0, 256, (90, 120, 3))
-            self.assertEqual(device.encode(image.tobytes(), limit), cpu.encode(image.tobytes(), limit))
+            future = [image.tobytes(), np.roll(image, 9, 1).tobytes()]
+            self.assertEqual(
+                device.encode(image.tobytes(), limit, future),
+                cpu.encode(image.tobytes(), limit, future),
+            )
 
 
 if __name__ == "__main__":

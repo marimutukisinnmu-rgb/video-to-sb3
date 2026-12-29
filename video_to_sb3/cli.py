@@ -21,6 +21,20 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _check_fit_options(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Fail before the long MP4 conversion, not after it."""
+    if args.palette != "fit":
+        if args.gpu or args.max_frame_chars is not None:
+            parser.error("--gpuと--max-frame-charsは--palette fit専用です。")
+        return
+    if args.gpu:
+        from .fit_sb3 import load_cupy
+
+        try:
+            load_cupy()
+        except PenSB3Error as exc:
+            parser.error(str(exc))
+
 def _add_project_json_limit_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--size", type=_positive_int, metavar="BYTES",
@@ -151,11 +165,13 @@ def build_pen_main(argv: list[str]) -> int:
                         help="bwパレットの白黒しきい値（0〜255、既定: 128）")
     parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭に戻る")
     parser.add_argument("--gpu", action="store_true", help="CUDA(CuPy)で圧縮する（--palette fit専用）")
+    parser.add_argument("--max-frame-chars", type=_positive_int, help="fitの1フレーム最大文字数（既定: 1500。小さいほど軽い）")
     parser.add_argument("--overwrite", action="store_true", help="既存の出力を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
                         help="SB3全体のサイズ上限（MiB）")
     _add_project_json_limit_arguments(parser)
     args = parser.parse_args(argv)
+    _check_fit_options(parser, args)
     if args.scale is None:
         args.scale = 1 if args.palette == "fit" else 2
 
@@ -187,6 +203,7 @@ def build_pen_main(argv: list[str]) -> int:
             every=args.every,
             loop=args.loop,
             gpu=args.gpu,
+            max_frame_chars=args.max_frame_chars,
             overwrite=args.overwrite,
             max_size_bytes=max_size,
             max_project_json_bytes=project_limit,
@@ -248,11 +265,13 @@ def convert_pen_main(argv: list[str]) -> int:
                         help="bwパレットのしきい値（0〜255、既定: 128）")
     parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭へ戻る")
     parser.add_argument("--gpu", action="store_true", help="CUDA(CuPy)で圧縮する（--palette fit専用）")
+    parser.add_argument("--max-frame-chars", type=_positive_int, help="fitの1フレーム最大文字数（既定: 1500。小さいほど軽い）")
     parser.add_argument("--overwrite", action="store_true", help="既存の出力SB3を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
                         help="出力SB3全体のサイズ上限（MiB）")
     _add_project_json_limit_arguments(parser)
     args = parser.parse_args(argv)
+    _check_fit_options(parser, args)
     if args.scale is None:
         args.scale = 1 if args.palette == "fit" else 2
 
@@ -305,6 +324,7 @@ def convert_pen_main(argv: list[str]) -> int:
             every=args.every,
             loop=args.loop,
             gpu=args.gpu,
+            max_frame_chars=args.max_frame_chars,
             overwrite=args.overwrite,
             max_size_bytes=max_size,
             max_project_json_bytes=project_limit,

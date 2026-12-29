@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 import zipfile
+from collections import deque
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -16,7 +18,9 @@ from . import pen_sb3 as base
 from .container import VTSB3Reader
 
 # Per-frame character cap: bounds Scratch's drawing work on scene changes.
-MAX_FRAME_CHARS = 3000
+# Official Scratch interprets blocks, so a lower cap plays more smoothly.
+DEFAULT_MAX_FRAME_CHARS = 1500
+MIN_MAX_FRAME_CHARS = 200
 
 _BINARY = {
     "+": ("operator_add", "NUM1", "NUM2"), "-": ("operator_subtract", "NUM1", "NUM2"),
@@ -267,6 +271,21 @@ def _player_blocks(script: _Script, frame_count: int, fps: Fraction, loop: bool)
     script.graph.data[event]["next"] = ids[0]
 
 
+def _shorten_ids(stage: dict[str, Any], sprite: dict[str, Any]) -> None:
+    """Replace 20-character block/variable ids; the bytes go to video instead."""
+    ids: dict[str, str] = {}
+
+    def short(match: re.Match) -> str:
+        return ids.setdefault(match.group(), f"_{len(ids):x}")
+
+    def rename(value: Any) -> Any:
+        return json.loads(re.sub(r"[0-9a-f]{20}", short, json.dumps(value, ensure_ascii=False)))
+
+    sprite["blocks"] = rename(sprite["blocks"])
+    for kind in ("variables", "lists"):
+        stage[kind] = {rename(key): value for key, value in stage[kind].items()}
+
+
 def make_fit_project(
     video_data: list[str], palette: list[int], fps: Fraction, loop: bool
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
@@ -297,9 +316,29 @@ def make_fit_project(
     costumes, swatches = _swatches(palette)
     sprite["costumes"] = costumes
     sprite["currentCostume"] = 0
+    _shorten_ids(stage, sprite)
     assets = {k: val for k, val in assets.items() if k == stage["costumes"][0]["md5ext"]}
     assets.update(swatches)
     return project, assets
+
+
+def _with_future(frames, every: int):
+    """Yield (index, frame, next selected frames) for every ``every``-th frame."""
+    window: deque = deque()
+    for index, rgb in enumerate(frames):
+        if index % every:
+            continue
+        window.append((index, rgb))
+        if len(window) > fit_lookahead():
+            yield (*window.popleft(), [frame for _i, frame in window])
+    while window:
+        yield (*window.popleft(), [frame for _i, frame in window])
+
+
+def fit_lookahead() -> int:
+    from .fit_codec import LOOKAHEAD  # imported late: NumPy is optional
+
+    return LOOKAHEAD
 
 
 def _dump(project: dict[str, Any]) -> bytes:
@@ -336,6 +375,7 @@ def build_fit_sb3(
     max_project_json_bytes: int | None = base.DEFAULT_PROJECT_JSON_LIMIT,
     progress_callback: base.ProgressCallback | None = None,
     gpu: bool = False,
+    max_frame_chars: int | None = None,
 ) -> base.PenSB3Result:
     """Encode every frame within an equal share of the project.json budget."""
     try:
@@ -356,6 +396,10 @@ def build_fit_sb3(
         raise base.PenSB3Error("fitモードは--scale 1専用です(画質は容量に合わせて自動調整します)。")
     if every < 1:
         raise base.PenSB3Error("everyは1以上の整数で指定してください。")
+
+    cap = DEFAULT_MAX_FRAME_CHARS if max_frame_chars is None else max_frame_chars
+    if cap < MIN_MAX_FRAME_CHARS:
+        raise base.PenSB3Error(f"max-frame-charsは{MIN_MAX_FRAME_CHARS}以上にしてください。")
 
     xp = np
     if gpu:
@@ -385,12 +429,12 @@ def build_fit_sb3(
     # escaping, so each encoded character costs exactly one byte afterwards.
     fixed = len(_dump(make_fit_project([""] * count, numbers, fps, loop)[0]))
     if max_project_json_bytes is None:
-        available = MAX_FRAME_CHARS * count
+        available = cap * count
     else:
         available = max_project_json_bytes - fixed - 64
     if available < count * 8:
         raise base.PenSB3Error("フレーム数に対してproject.jsonの上限が小さすぎます。")
-    first = min(MAX_FRAME_CHARS, available // 10)
+    first = min(cap, available // 10)
     share = (available - first) / count
     credit = float(first)
 
@@ -400,13 +444,11 @@ def build_fit_sb3(
     with VTSB3Reader(source) as reader:
         read_time = encode_time = 0.0
         mark = time.perf_counter()
-        for index, rgb in enumerate(reader.frames()):
-            if index % every:
-                continue
+        for index, rgb, future in _with_future(reader.frames(), every):
             start = time.perf_counter()
             read_time += start - mark
             credit += share
-            code = encoder.encode(rgb, min(MAX_FRAME_CHARS, int(credit)))
+            code = encoder.encode(rgb, min(cap, int(credit)), future)
             mark = time.perf_counter()
             encode_time += mark - start
             credit -= len(code)

@@ -27,6 +27,11 @@ SPLIT_BASE = 31
 SKIP_BASE = 46
 MAX_SKIP = 16
 MIN_LAMBDA = 600.0
+# Lookahead: a painted block stays on screen, so pixels that barely change in
+# the next frames count for more (encoder only; playback cost is unchanged).
+LOOKAHEAD = 4
+DECAY = 0.8
+GATE = 48  # a pixel stops counting once any channel moves this much
 # Approximate perceptual weighting of R, G, B.
 WEIGHT = np.array([1.4, 2.0, 1.7], dtype=np.float32)
 
@@ -119,16 +124,36 @@ class FitEncoder:
         self.x_leaf = xp.asarray(_LEAF)
         used = xp.asarray(_USED)
         self.x_mask = used[:, None] * used[None, :]
-        ones = xp.ones((ROOTS, ROOT, ROOT), dtype=xp.float32)
-        self.x_areas = _pyramid(ones, self.x_leaf, self.x_mask)
         # The cleared stage is white.
         self.canvas = np.full((HEIGHT, WIDTH, 3), 255, dtype=np.float32) * WEIGHT
 
-    def encode(self, rgb: bytes, limit: int) -> str:
-        xp = self.xp
+    def _upload(self, rgb: bytes):
         pixels = np.frombuffer(rgb, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3)
-        target = xp.asarray(pixels).astype(xp.float32) * self.x_weight
-        error = ((xp.asarray(self.canvas) - target) ** 2).sum(2)
+        return self.xp.asarray(pixels)
+
+    def _look_ahead(self, rgb: bytes, future):
+        """Blend each pixel with the frames it persists in -> (target, weight)."""
+        xp = self.xp
+        now = self._upload(rgb)
+        # Integer arithmetic (weights in tenths) is several times faster here.
+        total = now.astype(xp.uint16) * 10
+        count = xp.full((HEIGHT, WIDTH), 10, dtype=xp.uint16)
+        alive = xp.ones((HEIGHT, WIDTH), dtype=bool)
+        for step, later_rgb in enumerate(future[:LOOKAHEAD], 1):
+            later = self._upload(later_rgb)
+            near = (xp.maximum(later, now) - xp.minimum(later, now)) < GATE
+            alive &= near[..., 0] & near[..., 1] & near[..., 2]
+            weight = alive.astype(xp.uint16) * int(10 * DECAY ** step + 0.5)
+            total += later * weight[..., None]
+            count += weight
+        count = count.astype(xp.float32)
+        return total.astype(xp.float32) / count[..., None], count / 10
+
+    def encode(self, rgb: bytes, limit: int, future=()) -> str:
+        xp = self.xp
+        target, importance = self._look_ahead(rgb, future)
+        target = target * self.x_weight
+        error = ((xp.asarray(self.canvas) - target) ** 2).sum(2) * importance
         error_tiles = _tiles(error)
         cur0 = error_tiles.sum((1, 2))
         active = xp.nonzero(cur0 > MIN_LAMBDA)[0]
@@ -137,15 +162,17 @@ class FitEncoder:
 
         target_tiles = _tiles(target)[active]
         leaf, mask = self.x_leaf, self.x_mask
-        sums = _pyramid(target_tiles, leaf, mask)
-        squares = _pyramid((target_tiles * target_tiles).sum(3), leaf, mask)
+        weights = _tiles(importance)[active]
+        areas = _pyramid(weights, leaf, mask)  # weighted pixel counts
+        sums = _pyramid(target_tiles * weights[..., None], leaf, mask)
+        squares = _pyramid((target_tiles * target_tiles).sum(3) * weights, leaf, mask)
         errors = _pyramid(error_tiles[active], leaf, mask)
         active_cpu = self.to_cpu(active)
         current, fill, color = [], [], []
         # 1px nodes only matter when the picture is calm enough to afford them.
         depth = LEVELS if self.lam < 5000 else LEVELS - 1
         for level in range(depth):
-            area = self.x_areas[level][active]
+            area = areas[level]
             total = sums[level]
             square = squares[level]
             mean = total / xp.maximum(area, 1)[..., None]
