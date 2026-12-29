@@ -119,6 +119,8 @@ class _Script:
                 "size": ("pen_setPenSizeTo", ("SIZE",)), "color": ("pen_setPenColorToColor", ("COLOR",)),
                 "goto": ("motion_gotoxy", ("X", "Y")), "setx": ("motion_setx", ("X",)),
                 "wait": ("control_wait", ("DURATION",)),
+                "stamp": ("pen_stamp", ()), "hide": ("looks_hide", ()),
+                "costume": ("looks_switchcostumeto", ("COSTUME",)),
             }[kind]
             block = g.add(opcode, parent=parent)
             g.data[block]["inputs"] = {
@@ -139,113 +141,143 @@ class _Script:
         self.graph.data[definition]["next"] = ids[0]
 
 
+# Every node size the quadtree can produce. Each one gets its own custom block
+# and its own block of 32 square costumes, so Scratch does no size arithmetic.
+def _children(w: int, h: int) -> list[tuple[int, int, int, int]]:
+    """(dx, dy, width, height) of TL, TR, BL, BR; same rule as the encoder."""
+    a, c = w // 2, h // 2
+    return [(0, 0, a, c), (a, 0, w - a, c), (0, c, a, h - c), (a, c, w - a, h - c)]
+
+
+def _shapes() -> list[tuple[int, int]]:
+    found = [(40, 40)]
+    for w, h in found:  # grows while iterating
+        for _dx, _dy, cw, ch in _children(w, h):
+            if cw and ch and (cw, ch) != (w, h) and (cw, ch) not in found:
+                found.append((cw, ch))
+    return found
+
+
+SHAPES = _shapes()
+
+
+def _swatches(palette: list[int]) -> tuple[list[dict[str, Any]], dict[str, bytes]]:
+    """One solid costume per (shape, color); the anchor is its top-left corner."""
+    costumes, assets = [], {}
+    for w, h in SHAPES:
+        for index, color in enumerate(palette):
+            svg = (
+                f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
+                f'viewBox="0 0 {w} {h}" shape-rendering="crispEdges">'
+                f'<path fill="#{color:06x}" d="M0 0h{w}v{h}H0z"/></svg>'
+            ).encode("ascii")
+            digest = hashlib.md5(svg).hexdigest()
+            assets[f"{digest}.svg"] = svg
+            costumes.append({
+                "name": f"{w}x{h}-{index}", "bitmapResolution": 1, "dataFormat": "svg",
+                "assetId": digest, "md5ext": f"{digest}.svg",
+                "rotationCenterX": 0, "rotationCenterY": 0,
+            })
+    return costumes, assets
+
+
 def _player_blocks(script: _Script, frame_count: int, fps: Fraction, loop: bool) -> None:
     v = lambda name: ("var", name)
     a = lambda name: ("arg", name)
-    add = lambda x, y: ("+", x, y)
-    sub = lambda x, y: ("-", x, y)
-    half = lambda x: ("floor", ("/", x, 2))
-    read = ("-", ("itemnum", "codec alphabet", ("letter", v("ptr"), v("code"))), 1)
+    offset = lambda value, delta: value if not delta else (("+", value, delta) if delta > 0 else ("-", value, -delta))
+    # 1..32 means a color, 33..47 a split mask, above 47 a run of skipped roots.
+    read = ("itemnum", "codec alphabet", ("letter", v("ptr"), v("code")))
+    name = lambda w, h: f"node {w}x{h} %s %s"
 
     render = script.define("render", [])
-    node = script.define("node %s %s %s %s", ["x", "y", "w", "h"])
-    split = script.define("split %s %s %s %s %s", ["x", "y", "w", "h", "m"])
-    fill = script.define("fill %s %s %s %s", ["x", "y", "w", "h"])
+    definitions = {(w, h): script.define(name(w, h), ["x", "y"]) for w, h in SHAPES}
+    splits = {
+        (w, h): script.define(f"split {w}x{h} %s %s %s", ["x", "y", "m"])
+        for w, h in SHAPES if (w, h) != (1, 1)
+    }
+
+    for number, (w, h) in enumerate(SHAPES):
+        first = number * 32  # costume number = first + token (both 1-based)
+        paint = [
+            ("costume", ("+", v("token"), first) if first else v("token")),
+            ("goto", a("x"), a("y")),
+            ("stamp",),
+        ]
+        if (w, h) == (1, 1):
+            body = [("set", "token", read), ("change", "ptr", 1), *paint]
+        else:
+            body = [
+                ("set", "token", read), ("change", "ptr", 1),
+                ("ifelse", ("<", v("token"), 33), paint,
+                 [("call", f"split {w}x{h} %s %s %s", a("x"), a("y"), ("-", v("token"), 32))]),
+            ]
+        script.fill_definition(definitions[w, h], body)
+
+    for (w, h), definition in splits.items():
+        body = []
+        for bit, (dx, dy, cw, ch) in enumerate(_children(w, h)):
+            if cw and ch:
+                # Screen y grows downwards but stage y grows upwards.
+                call = ("call", name(cw, ch), offset(a("x"), dx), offset(a("y"), -dy))
+                body.append(("if", ("=", ("item", f"bit {bit + 1}", a("m")), 1), [call]))
+        script.fill_definition(definition, body)
 
     script.fill_definition(render, [
-        ("until", (">", v("frame"), v("target")), [
-            ("set", "code", ("item", "video data", v("frame"))),
-            ("set", "ptr", 1),
-            ("set", "root", 0),
-            ("until", (">", v("ptr"), ("length", v("code"))), [
-                ("set", "token", read),
-                ("ifelse", (">", v("token"), 46), [
-                    ("change", "root", sub(v("token"), 46)),
-                    ("change", "ptr", 1),
-                ], [
-                    ("call", "node %s %s %s %s",
-                     ("*", ("mod", v("root"), 12), 40), ("*", ("floor", ("/", v("root"), 12)), 40), 40, 40),
-                    ("change", "root", 1),
+        # Catch up at most two frames per screen refresh: a slow computer then
+        # plays slightly slower instead of freezing for long stretches.
+        ("repeat", 2, [
+            ("if", ("<", v("frame"), ("+", v("target"), 1)), [
+                ("set", "code", ("item", "video data", v("frame"))),
+                ("set", "ptr", 1),
+                ("set", "root", 1),
+                ("until", (">", v("ptr"), ("length", v("code"))), [
+                    ("set", "token", read),
+                    ("ifelse", (">", v("token"), 47), [
+                        ("change", "root", ("-", v("token"), 47)),
+                        ("change", "ptr", 1),
+                    ], [
+                        ("call", name(40, 40), ("item", "root x", v("root")), ("item", "root y", v("root"))),
+                        ("change", "root", 1),
+                    ]),
                 ]),
+                ("change", "frame", 1),
             ]),
-            ("change", "frame", 1),
-        ]),
-    ])
-
-    script.fill_definition(node, [
-        ("set", "token", read),
-        ("change", "ptr", 1),
-        ("ifelse", ("<", v("token"), 32), [
-            ("set", "pen color", ("item", "color palette", add(v("token"), 1))),
-            ("call", "fill %s %s %s %s", a("x"), a("y"), a("w"), a("h")),
-        ], [
-            ("call", "split %s %s %s %s %s", a("x"), a("y"), a("w"), a("h"), sub(v("token"), 31)),
-        ]),
-    ])
-
-    x, y, w, h, m = a("x"), a("y"), a("w"), a("h"), a("m")
-    children = [
-        (x, y, half(a("w")), half(a("h"))),
-        (add(a("x"), half(a("w"))), a("y"), sub(a("w"), half(a("w"))), half(a("h"))),
-        (a("x"), add(a("y"), half(a("h"))), half(a("w")), sub(a("h"), half(a("h")))),
-        (add(a("x"), half(a("w"))), add(a("y"), half(a("h"))),
-         sub(a("w"), half(a("w"))), sub(a("h"), half(a("h")))),
-    ]
-    script.fill_definition(split, [
-        ("if", ("=", ("mod", ("floor", ("/", a("m"), bit)), 2), 1), [("call", "node %s %s %s %s", *child)])
-        for bit, child in zip((1, 2, 4, 8), children)
-    ])
-
-    # Lines of diameter p, inset by p/4 so the round caps barely leave the box.
-    # Scratch shifts diameter 1 and 3 by half a pixel; "shift" cancels that.
-    px = lambda offset: sub(sub(add(a("x"), offset), 240), v("shift"))
-    script.fill_definition(fill, [
-        ("ifelse", (">", a("h"), 4), [("set", "p", 4)], [("set", "p", a("h"))]),
-        ("ifelse", ("or", ("=", v("p"), 1), ("=", v("p"), 3)),
-         [("set", "shift", 0.5)], [("set", "shift", 0)]),
-        ("size", v("p")),
-        ("color", v("pen color")),
-        ("set", "row", 0),
-        ("repeat", ("ceiling", ("/", a("h"), v("p"))), [
-            ("set", "top", add(a("y"), v("row"))),
-            ("if", (">", v("top"), sub(add(a("y"), a("h")), v("p"))),
-             [("set", "top", sub(add(a("y"), a("h")), v("p")))]),
-            ("up",),
-            ("goto", px(("/", v("p"), 4)),
-             sub(sub(sub(180, v("top")), ("/", v("p"), 2)), v("shift"))),
-            ("down",),
-            ("setx", px(sub(a("w"), ("/", v("p"), 4)))),
-            ("up",),
-            ("change", "row", v("p")),
         ]),
     ])
 
     playback = [
         ("clear",),
+        ("up",),
         ("set", "frame", 1),
         ("set", "start time", ("timer",)),
         ("until", (">", v("frame"), frame_count), [
-            ("set", "target", add(("floor", ("*", sub(("timer",), v("start time")), float(fps))), 1)),
-            ("if", (">", v("target"), frame_count), [("set", "target", frame_count)]),
-            ("call", "render"),
+            # Frame due now, plus one: keeps a steady one frame per refresh even
+            # when Scratch's 30 Hz tick and the timer drift against each other.
+            ("set", "target", ("+", ("floor", ("*", ("-", ("timer",), v("start time")), float(fps))), 1)),
+            ("if", ("<", v("frame"), ("+", v("target"), 2)), [
+                ("if", (">", v("frame"), v("target")), [("set", "target", v("frame"))]),
+                ("if", (">", v("target"), frame_count), [("set", "target", frame_count)]),
+                ("call", "render"),
+            ]),
         ]),
         ("wait", float(1 / fps)),
     ]
     event = script.graph.add("event_whenflagclicked", top_level=True)
-    ids = script.body([("forever", playback)] if loop else playback, event)
+    ids = script.body([("hide",), *([("forever", playback)] if loop else playback)], event)
     script.graph.data[event]["next"] = ids[0]
 
 
 def make_fit_project(
     video_data: list[str], palette: list[int], fps: Fraction, loop: bool
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
-    names = ["frame", "target", "start time", "code", "ptr", "root", "token",
-             "pen color", "p", "shift", "row", "top"]
+    names = ["frame", "target", "start time", "code", "ptr", "root", "token"]
     variables = {name: base._uid() for name in names}
     contents = {
         "video data": video_data,
         "codec alphabet": list(base.BW_COMPACT_ALPHABET),
-        "color palette": palette,
+        "root x": [(r % 12) * 40 - 240 for r in range(108)],
+        "root y": [180 - (r // 12) * 40 for r in range(108)],
+        **{f"bit {k + 1}": [(mask >> k) & 1 for mask in range(1, 16)] for k in range(4)},
     }
     lists = {name: base._uid() for name in contents}
     script = _Script(variables, lists)
@@ -261,6 +293,12 @@ def make_fit_project(
     stage["variables"] = {variables[n]: [n, 0] for n in names}
     stage["lists"] = {lists[n]: [n, contents[n]] for n in contents}
     sprite["blocks"] = script.graph.data
+    sprite["visible"] = False
+    costumes, swatches = _swatches(palette)
+    sprite["costumes"] = costumes
+    sprite["currentCostume"] = 0
+    assets = {k: val for k, val in assets.items() if k == stage["costumes"][0]["md5ext"]}
+    assets.update(swatches)
     return project, assets
 
 
