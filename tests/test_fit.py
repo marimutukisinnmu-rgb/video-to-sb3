@@ -7,7 +7,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from video_to_sb3.container import VTSB3Writer
+from video_to_sb3.container import VTSB3Reader, VTSB3Writer
 from video_to_sb3.pen_sb3 import build_pen_sb3
 
 try:
@@ -16,6 +16,21 @@ try:
     from video_to_sb3 import fit_codec
 except ImportError:  # NumPy is optional for the other modes.
     np = None
+
+
+class KeyframeTests(unittest.TestCase):
+    def test_keyframes_match_full_decode(self):
+        frames = [bytes([i, i, i]) * 8 + bytes([0, i, 9]) * 8 for i in range(20)]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "in.vtsb3"
+            with VTSB3Writer(source, 4, 4, fps=30, keyframe_interval=5) as writer:
+                for frame in frames:
+                    writer.write_frame(frame)
+            with VTSB3Reader(source) as reader:
+                sampled = list(reader.keyframes(5))
+        self.assertEqual(sampled[0], frames[0])
+        self.assertTrue(set(sampled) <= set(frames))
+        self.assertGreaterEqual(len(sampled), 4)
 
 
 @unittest.skipIf(np is None, "fitモードはNumPyが必要")
@@ -53,6 +68,61 @@ class FitModeTests(unittest.TestCase):
             fit_codec.decode_into(code, canvas, palette)
             expected = np.rint(encoder.canvas / fit_codec.WEIGHT).astype(np.uint8)
             np.testing.assert_array_equal(canvas, expected)
+
+
+class _Device(np.ndarray if np is not None else object):
+    """Stand-in for cupy.ndarray: refuses to mix with host (NumPy) arrays."""
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        for value in inputs:
+            if type(value) is np.ndarray and value.ndim:
+                raise TypeError(f"host array mixed into device {ufunc.__name__}")
+        host = [v.view(np.ndarray) if isinstance(v, _Device) else v for v in inputs]
+        if out is not None:
+            kwargs["out"] = tuple(v.view(np.ndarray) for v in out)
+        result = getattr(ufunc, method)(*host, **kwargs)
+        return result.view(_Device) if isinstance(result, np.ndarray) else result
+
+    def __getitem__(self, key):
+        for part in key if isinstance(key, tuple) else (key,):
+            if type(part) is np.ndarray:
+                raise TypeError("host index used on a device array")
+        return super().__getitem__(key)
+
+
+class _FakeCupy:
+    def __getattr__(self, name):
+        attribute = getattr(np, name)
+        if not callable(attribute) or isinstance(attribute, type):
+            return attribute
+
+        def call(*args, **kwargs):
+            if name != "asarray" and any(type(a) is np.ndarray for a in args):
+                raise TypeError(f"host array passed to device function {name}")
+            result = attribute(*[a.view(np.ndarray) if isinstance(a, _Device) else a for a in args], **kwargs)
+            if isinstance(result, tuple):
+                return tuple(r.view(_Device) for r in result)
+            return result.view(_Device)
+
+        return call
+
+    @staticmethod
+    def asnumpy(array):
+        return np.array(array.view(np.ndarray))
+
+
+@unittest.skipIf(np is None, "fitモードはNumPyが必要")
+class DevicePathTests(unittest.TestCase):
+    def test_device_path_keeps_arrays_separate_and_matches_cpu(self):
+        rng = np.random.default_rng(3)
+        palette = rng.integers(0, 256, (32, 3)).astype(np.uint8)
+        cpu = fit_codec.FitEncoder(palette)
+        device = fit_codec.FitEncoder(palette, _FakeCupy())
+        image = np.full((360, 480, 3), 255, dtype=np.uint8)
+        for limit in (40, 600, 3000, 3000):
+            x, y = rng.integers(0, 300), rng.integers(0, 200)
+            image[y:y + 90, x:x + 120] = rng.integers(0, 256, (90, 120, 3))
+            self.assertEqual(device.encode(image.tobytes(), limit), cpu.encode(image.tobytes(), limit))
 
 
 if __name__ == "__main__":

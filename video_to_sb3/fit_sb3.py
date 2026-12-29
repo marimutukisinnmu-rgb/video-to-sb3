@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import tempfile
+import time
 import zipfile
 from fractions import Fraction
 from pathlib import Path
@@ -266,6 +268,24 @@ def _dump(project: dict[str, Any]) -> bytes:
     return json.dumps(project, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+GPU_HELP = (
+    'CUDA版CuPyが必要です: py -m pip install "cupy-cuda12x[ctk]" '
+    "(GTX 900番台はCUDA 12系。13系は非対応です)"
+)
+
+
+def load_cupy() -> tuple[Any, str]:
+    """Return (cupy, GPU name), failing loudly instead of falling back to CPU."""
+    try:
+        import cupy
+
+        int((cupy.arange(4) * 2).sum())  # Compiles and runs a real kernel.
+        name = cupy.cuda.runtime.getDeviceProperties(0)["name"]
+    except Exception as exc:
+        raise base.PenSB3Error(f"GPUを使えません: {exc}\n{GPU_HELP}") from exc
+    return cupy, name.decode() if isinstance(name, bytes) else str(name)
+
+
 def build_fit_sb3(
     input_path: str | Path,
     output_path: str | Path,
@@ -277,6 +297,7 @@ def build_fit_sb3(
     max_size_bytes: int | None = None,
     max_project_json_bytes: int | None = base.DEFAULT_PROJECT_JSON_LIMIT,
     progress_callback: base.ProgressCallback | None = None,
+    gpu: bool = False,
 ) -> base.PenSB3Result:
     """Encode every frame within an equal share of the project.json budget."""
     try:
@@ -298,6 +319,11 @@ def build_fit_sb3(
     if every < 1:
         raise base.PenSB3Error("everyは1以上の整数で指定してください。")
 
+    xp = np
+    if gpu:
+        xp, gpu_name = load_cupy()
+        print(f"\n[fit] GPUを使用: {gpu_name}", file=sys.stderr, flush=True)
+
     # First pass: collect pixels for the 32-color palette.
     with VTSB3Reader(source) as reader:
         header = reader.header
@@ -307,10 +333,10 @@ def build_fit_sb3(
             raise base.PenSB3Error("入力FPS/everyは30以下にしてください。")
         fps = header.fps / every
         count = (header.frame_count + every - 1) // every
-        step = max(1, count // 48) * every
+        print("\n[fit] パレットを作成中...", file=sys.stderr, flush=True)
         samples = [
             np.frombuffer(rgb, dtype=np.uint8).reshape(360, 480, 3)[2::6, 2::6].reshape(-1, 3).copy()
-            for index, rgb in enumerate(reader.frames()) if index % step == 0
+            for rgb in reader.keyframes(max(1, header.frame_count // 48))
         ]
     if count < 1:
         raise base.PenSB3Error("フレームがありません。")
@@ -330,20 +356,34 @@ def build_fit_sb3(
     share = (available - first) / count
     credit = float(first)
 
-    encoder = fit_codec.FitEncoder(palette)
+    encoder = fit_codec.FitEncoder(palette, xp)
     video_data: list[str] = []
     used = 0
     with VTSB3Reader(source) as reader:
+        read_time = encode_time = 0.0
+        mark = time.perf_counter()
         for index, rgb in enumerate(reader.frames()):
             if index % every:
                 continue
+            start = time.perf_counter()
+            read_time += start - mark
             credit += share
             code = encoder.encode(rgb, min(MAX_FRAME_CHARS, int(credit)))
+            mark = time.perf_counter()
+            encode_time += mark - start
             credit -= len(code)
             used += len(code)
             video_data.append(code)
             if progress_callback is not None and (len(video_data) % 30 == 0 or len(video_data) == count):
                 progress_callback(index + 1, reader.header.frame_count, used)
+            done = len(video_data)
+            if done == 10 or done % 150 == 0:
+                left = (read_time + encode_time) / done * (count - done) / 60
+                print(
+                    f"\n[fit] 1枚あたり 読込 {read_time / done * 1000:.0f}ms / "
+                    f"変換 {encode_time / done * 1000:.0f}ms、残り約{left:.0f}分",
+                    file=sys.stderr, flush=True,
+                )
     if len(video_data) != count:
         raise base.PenSB3Error("選択フレーム数が一致しません。")
 

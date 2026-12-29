@@ -89,6 +89,19 @@ def rle_encode_rgb(data: bytes | bytearray | memoryview) -> bytes:
 def rle_decode_rgb(data: bytes, expected_size: Optional[int] = None) -> bytes:
     if len(data) == 0 or len(data) % _RLE_RECORD.size != 0:
         raise CodecError("RLEデータの長さが不正です。")
+    np = _numpy_module()
+    if np is not None and expected_size is not None:
+        # Vectorized: noisy video can contain >100,000 runs per frame.
+        records = np.frombuffer(data, dtype=np.uint8).reshape(-1, _RLE_RECORD.size)
+        lengths = records[:, :4].copy().view("<u4").ravel().astype(np.int64)
+        if not lengths.all():
+            raise CodecError("RLEに長さ0のランがあります。")
+        total = int(lengths.sum())
+        if total > expected_size // 3:
+            raise CodecError("RLEの展開サイズが指定サイズを超えました。")
+        if total * 3 != expected_size:
+            raise CodecError(f"RLE展開サイズが一致しません: {total * 3} != {expected_size}")
+        return np.repeat(records[:, 4:], lengths, axis=0).tobytes()
     output = bytearray()
     expected_pixels = expected_size // 3 if expected_size is not None else None
     decoded_pixels = 0

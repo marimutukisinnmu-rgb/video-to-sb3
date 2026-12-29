@@ -150,6 +150,7 @@ def build_pen_main(argv: list[str]) -> int:
     parser.add_argument("--threshold", type=int, default=128,
                         help="bwパレットの白黒しきい値（0〜255、既定: 128）")
     parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭に戻る")
+    parser.add_argument("--gpu", action="store_true", help="CUDA(CuPy)で圧縮する（--palette fit専用）")
     parser.add_argument("--overwrite", action="store_true", help="既存の出力を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
                         help="SB3全体のサイズ上限（MiB）")
@@ -185,6 +186,7 @@ def build_pen_main(argv: list[str]) -> int:
             scale=args.scale,
             every=args.every,
             loop=args.loop,
+            gpu=args.gpu,
             overwrite=args.overwrite,
             max_size_bytes=max_size,
             max_project_json_bytes=project_limit,
@@ -245,6 +247,7 @@ def convert_pen_main(argv: list[str]) -> int:
     parser.add_argument("--threshold", type=int, default=128,
                         help="bwパレットのしきい値（0〜255、既定: 128）")
     parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭へ戻る")
+    parser.add_argument("--gpu", action="store_true", help="CUDA(CuPy)で圧縮する（--palette fit専用）")
     parser.add_argument("--overwrite", action="store_true", help="既存の出力SB3を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
                         help="出力SB3全体のサイズ上限（MiB）")
@@ -301,6 +304,7 @@ def convert_pen_main(argv: list[str]) -> int:
             scale=args.scale,
             every=args.every,
             loop=args.loop,
+            gpu=args.gpu,
             overwrite=args.overwrite,
             max_size_bytes=max_size,
             max_project_json_bytes=project_limit,

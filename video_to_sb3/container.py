@@ -257,5 +257,33 @@ class VTSB3Reader:
         if self._file.read(1):
             raise ContainerError("最終フレームの後ろに余分なデータがあります。")
 
+    def keyframes(self, min_gap: int) -> Iterator[bytes]:
+        """Yield keyframes at least ``min_gap`` apart without decoding the rest.
+
+        Call on a freshly opened reader. Skipped payloads are seeked over.
+        """
+        frame_size = self.header.frame_size
+        next_index = 0
+        for index in range(self.header.frame_count):
+            record = _read_exact(self._file, FRAME_STRUCT.size)
+            if len(record) != FRAME_STRUCT.size:
+                raise ContainerError(f"フレーム{index}のレコードが途中で終わっています。")
+            _number, codec_value, _flags, payload_size, expected_crc = FRAME_STRUCT.unpack(record)
+            if payload_size < 1 or payload_size > (frame_size // 3) * 7 + 65536:
+                raise ContainerError(f"フレーム{index}のpayloadサイズが不正です。")
+            # Codec 0 and 1 are self-contained keyframes.
+            if index < next_index or codec_value not in (0, 1):
+                self._file.seek(payload_size, 1)
+                continue
+            payload = _read_exact(self._file, payload_size)
+            try:
+                frame = decode_frame_payload(codec_value, payload, None, frame_size)
+            except CodecError as exc:
+                raise ContainerError(f"フレーム{index}を復元できません: {exc}") from exc
+            if (zlib.crc32(frame) & 0xFFFFFFFF) != expected_crc:
+                raise ContainerError(f"フレーム{index}のCRC32が一致しません。")
+            next_index = index + min_gap
+            yield frame
+
     def __iter__(self) -> Iterator[bytes]:
         return self.frames()

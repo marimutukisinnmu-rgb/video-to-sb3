@@ -62,10 +62,9 @@ def _tiles(image: np.ndarray) -> np.ndarray:
     return t.reshape((ROOTS, ROOT, ROOT) + image.shape[2:])
 
 
-def _pyramid(tiles: np.ndarray) -> list[np.ndarray]:
-    """Per-node sums for every level, coarsest first."""
-    mask = np.outer(_USED, _USED)
-    leaf = tiles[:, _LEAF[:, None], _LEAF[None, :]]
+def _pyramid(tiles, index, mask) -> list:
+    """Per-node sums for every level, coarsest first (NumPy or CuPy)."""
+    leaf = tiles[:, index[:, None], index[None, :]]
     leaf = leaf * mask.reshape(mask.shape + (1,) * (leaf.ndim - 3))
     out = [leaf]
     for _ in range(LEVELS - 1):
@@ -97,13 +96,14 @@ def build_palette(samples: np.ndarray, iterations: int = 12) -> np.ndarray:
     return rgb
 
 
-AREAS = _pyramid(np.ones((ROOTS, ROOT, ROOT), dtype=np.float32))
-
-
 class FitEncoder:
     """Closed-loop encoder: it tracks exactly what the Pen layer shows."""
 
-    def __init__(self, palette: np.ndarray) -> None:
+    def __init__(self, palette: np.ndarray, xp=np) -> None:
+        # xp is numpy (CPU) or cupy (CUDA). Heavy per-frame math runs on xp;
+        # the palette setup, canvas and serialization stay on the CPU.
+        self.xp = xp
+        self.to_cpu = getattr(xp, "asnumpy", np.asarray)
         self.palette = palette.astype(np.uint8)
         self.weighted = self.palette.astype(np.float32) * WEIGHT
         grid = np.arange(64, dtype=np.float32) * 4 + 2
@@ -113,39 +113,51 @@ class FitEncoder:
             cube = np.stack([np.full_like(g, grid[r]), g, b], -1) * WEIGHT
             self.lut[r] = ((cube[:, :, None] - self.weighted) ** 2).sum(-1).argmin(-1)
         self.lam = MIN_LAMBDA
+        self.x_weight = xp.asarray(WEIGHT)
+        self.x_weighted = xp.asarray(self.weighted)
+        self.x_lut = xp.asarray(self.lut)
+        self.x_leaf = xp.asarray(_LEAF)
+        used = xp.asarray(_USED)
+        self.x_mask = used[:, None] * used[None, :]
+        ones = xp.ones((ROOTS, ROOT, ROOT), dtype=xp.float32)
+        self.x_areas = _pyramid(ones, self.x_leaf, self.x_mask)
         # The cleared stage is white.
         self.canvas = np.full((HEIGHT, WIDTH, 3), 255, dtype=np.float32) * WEIGHT
 
     def encode(self, rgb: bytes, limit: int) -> str:
-        target = np.frombuffer(rgb, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3).astype(np.float32) * WEIGHT
-        error = ((self.canvas - target) ** 2).sum(2)
+        xp = self.xp
+        pixels = np.frombuffer(rgb, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3)
+        target = xp.asarray(pixels).astype(xp.float32) * self.x_weight
+        error = ((xp.asarray(self.canvas) - target) ** 2).sum(2)
         error_tiles = _tiles(error)
         cur0 = error_tiles.sum((1, 2))
-        active = np.nonzero(cur0 > MIN_LAMBDA)[0]
+        active = xp.nonzero(cur0 > MIN_LAMBDA)[0]
         if not len(active) or limit < 2:
             return ""
 
         target_tiles = _tiles(target)[active]
-        sums = _pyramid(target_tiles)
-        squares = _pyramid((target_tiles * target_tiles).sum(3))
-        errors = _pyramid(error_tiles[active])
+        leaf, mask = self.x_leaf, self.x_mask
+        sums = _pyramid(target_tiles, leaf, mask)
+        squares = _pyramid((target_tiles * target_tiles).sum(3), leaf, mask)
+        errors = _pyramid(error_tiles[active], leaf, mask)
+        active_cpu = self.to_cpu(active)
         current, fill, color = [], [], []
         # 1px nodes only matter when the picture is calm enough to afford them.
         depth = LEVELS if self.lam < 5000 else LEVELS - 1
         for level in range(depth):
-            area = AREAS[level][active]
+            area = self.x_areas[level][active]
             total = sums[level]
             square = squares[level]
-            mean = total / np.maximum(area, 1)[..., None]
-            q = np.clip(mean / WEIGHT / 4, 0, 63).astype(np.intp)
-            index = self.lut[q[..., 0], q[..., 1], q[..., 2]]
-            c = self.weighted[index]
+            mean = total / xp.maximum(area, 1)[..., None]
+            q = xp.clip(mean / self.x_weight / 4, 0, 63).astype(xp.intp)
+            index = self.x_lut[q[..., 0], q[..., 1], q[..., 2]]
+            c = self.x_weighted[index]
             c0, c1, c2 = c[..., 0], c[..., 1], c[..., 2]
             d = (square - 2 * (c0 * total[..., 0] + c1 * total[..., 1] + c2 * total[..., 2])
                  + area * (c0 * c0 + c1 * c1 + c2 * c2))
-            d[area == 0] = np.inf
+            d[area == 0] = xp.inf
             current.append(errors[level])
-            fill.append(d.astype(np.float32))
+            fill.append(d.astype(xp.float32))
             color.append(index)
 
         def solve(lam: float):
@@ -153,24 +165,25 @@ class FitEncoder:
             cost = chars = None
             for level in range(depth - 1, -1, -1):
                 best = current[level]
-                choice = np.zeros(best.shape, dtype=np.uint8)
-                length = np.zeros(best.shape, dtype=np.int16)
+                choice = xp.zeros(best.shape, dtype=xp.uint8)
+                length = xp.zeros(best.shape, dtype=xp.int16)
                 filled = fill[level] + lam
                 use = filled < best
-                best = np.where(use, filled, best)
+                best = xp.where(use, filled, best)
                 choice[use] = 1
                 length[use] = 1
                 if cost is not None:
                     split = _quad_sum(cost) + lam
                     inner = _quad_sum(chars)
                     use = (inner > 0) & (split < best)
-                    best = np.where(use, split, best)
+                    best = xp.where(use, split, best)
                     choice[use] = 2
-                    length = np.where(use, inner + 1, length)
+                    length = xp.where(use, inner + 1, length)
                 cost, chars = best, length
                 choices[level] = choice
-            roots = chars[:, 0, 0]
-            coded = active[roots > 0]
+            # The only GPU -> CPU sync per lambda trial: 108 numbers at most.
+            roots = self.to_cpu(chars[:, 0, 0])
+            coded = active_cpu[roots > 0]
             gaps = np.diff(np.concatenate(([-1], coded))) - 1
             total = int(roots.sum()) + int(((gaps + MAX_SKIP - 1) // MAX_SKIP).sum())
             return total, choices
@@ -201,7 +214,11 @@ class FitEncoder:
             return ""  # Not even the coarsest update fits; wait for credit.
         self.lam = float(np.exp(fits))
         choices = best
-        return self._serialize(active, choices, color)
+        return self._serialize(
+            active_cpu,
+            [self.to_cpu(a) for a in choices],
+            [self.to_cpu(a) for a in color[:depth]],
+        )
 
     def _serialize(self, active, choices, color) -> str:
         out: list[str] = []

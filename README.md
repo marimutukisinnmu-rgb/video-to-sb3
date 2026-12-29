@@ -75,6 +75,18 @@ py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --palette fit --scale
 - 線の端が丸いため、色の境界が約1pxにじむことがあります。
 - 解像度は480×360固定で、`--scale` は1のみです。`analyze_pen.py` はこのモードに対応していません。
 
+### GPU(CUDA)で圧縮する
+
+`--gpu` を付けると、fitモードの圧縮計算をCuPyでGPU実行します。MP4→VTSB3の変換と書き出しはCPUのままです。GeForce GTX 900番台(Maxwell)はCUDA 12系を使ってください(13系は非対応)。
+
+```powershell
+py -m pip install "cupy-cuda12x[ctk]"
+py tools\bench_fit.py output_pen.sb3.work\intermediate.vtsb3
+py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --palette fit --gpu
+```
+
+`bench_fit.py` は同じ100フレームをCPUとGPUで圧縮して時間を表示します。速い方を使ってください。初回はGPUカーネルのコンパイルで開始が遅くなります。
+
 ## 本家Scratch Penプレイヤーを生成する
 
 まず動作確認用の小さなデモSB3を生成するには:
