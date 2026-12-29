@@ -13,7 +13,7 @@ from video_to_sb3.pen_sb3 import build_pen_sb3
 try:
     import numpy as np
 
-    from video_to_sb3 import fit_codec
+    from video_to_sb3 import fit_codec, fit_sb3
 except ImportError:  # NumPy is optional for the other modes.
     np = None
 
@@ -45,14 +45,24 @@ class FitModeTests(unittest.TestCase):
                 for frame in frames:
                     writer.write_frame(frame)
             result = build_pen_sb3(
-                source, output, palette="fit", scale=1, max_project_json_bytes=70_000
+                source, output, palette="fit", scale=1, max_project_json_bytes=300_000
             )
             with zipfile.ZipFile(output) as archive:
                 data = archive.read("project.json")
-            self.assertLessEqual(len(data), 70_000)
+            self.assertLessEqual(len(data), 300_000)
             self.assertEqual(len(data), result.project_json_bytes)
-            lists = dict(json.loads(data)["targets"][0]["lists"].values())
+            project = json.loads(data)
+            lists = dict(project["targets"][0]["lists"].values())
             self.assertEqual(len(lists["video data"]), 6)
+
+            sprite = project["targets"][1]
+            self.assertEqual(len(sprite["costumes"]), len(fit_sb3.SHAPES) * 32)
+            opcodes = {block["opcode"] for block in sprite["blocks"].values()}
+            self.assertIn("pen_stamp", opcodes)
+            self.assertIn("looks_switchcostumeto", opcodes)
+            with zipfile.ZipFile(output) as archive:
+                archive_names = set(archive.namelist())
+            self.assertTrue(all(costume["md5ext"] in archive_names for costume in sprite["costumes"]))
 
     def test_decoder_matches_encoder_canvas(self):
         image = np.full((360, 480, 3), 255, dtype=np.uint8)
