@@ -3872,6 +3872,17 @@ def build_pen_sb3(
     The default scale=2 reduces 480x360 input to 240x180 and draws each sample
     as a 2x2 Pen mark, matching the supplied 100% Pen reference resolution.
     """
+    if palette == "pen-fit16":
+        from .pen_fit16 import build_pen_fit16_sb3
+
+        if gpu or max_frame_chars is not None:
+            raise PenSB3Error("--gpuと--max-frame-charsは--palette fit専用です。")
+        return build_pen_fit16_sb3(
+            input_path, output_path, scale=scale, every=every, loop=loop,
+            overwrite=overwrite, max_size_bytes=max_size_bytes,
+            max_project_json_bytes=max_project_json_bytes,
+            progress_callback=progress_callback,
+        )
     if palette == "fit":
         from .fit_sb3 import build_fit_sb3
 
