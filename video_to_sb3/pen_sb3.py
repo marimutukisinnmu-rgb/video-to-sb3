@@ -7,7 +7,7 @@ import os
 import tempfile
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable
@@ -3873,16 +3873,20 @@ def build_pen_sb3(
     as a 2x2 Pen mark, matching the supplied 100% Pen reference resolution.
     """
     if palette == "pen-fit16":
-        from .pen_fit16 import build_pen_fit16_sb3
-
+        # pen-fit16 is the strict 1px / every-frame profile, but it uses the
+        # mature color16 row codec (RLE + delta + local bit packing + tile skips)
+        # instead of the much larger quadtree token stream. Both preserve every
+        # pixel after the same adaptive 16-color quantization.
         if gpu or max_frame_chars is not None:
             raise PenSB3Error("--gpuと--max-frame-charsは--palette fit専用です。")
-        return build_pen_fit16_sb3(
-            input_path, output_path, scale=scale, every=every, loop=loop,
-            overwrite=overwrite, max_size_bytes=max_size_bytes,
+        result = build_pen_sb3(
+            input_path, output_path, palette="color16", threshold=threshold,
+            scale=scale, every=every, loop=loop, overwrite=overwrite,
+            max_size_bytes=max_size_bytes,
             max_project_json_bytes=max_project_json_bytes,
             progress_callback=progress_callback,
         )
+        return replace(result, palette="pen-fit16")
     if palette == "fit":
         from .fit_sb3 import build_fit_sb3
 
