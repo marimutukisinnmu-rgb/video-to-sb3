@@ -212,7 +212,6 @@ def build_pen_main(argv: list[str]) -> int:
             max_size_bytes=max_size,
             max_project_json_bytes=project_limit,
             progress_callback=progress,
-            parallel_workers=args.parallel_workers,
         )
         print("\n生成完了")
         print(f"SB3: {result.output_path}")
@@ -331,6 +330,7 @@ def convert_pen_main(argv: list[str]) -> int:
             loop=args.loop,
             gpu=args.gpu,
             max_frame_chars=args.max_frame_chars,
+            parallel_workers=args.parallel_workers,
             overwrite=args.overwrite,
             max_size_bytes=max_size,
             max_project_json_bytes=project_limit,
