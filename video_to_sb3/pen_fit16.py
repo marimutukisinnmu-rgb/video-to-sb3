@@ -225,7 +225,7 @@ def _get_geometry() -> _Geometry:
     return _GEOMETRY
 
 
-def _build_player_blocks(script: Any, frame_count: int, fps: Fraction) -> None:
+def _build_player_blocks(script: Any, frame_count: int, fps: Fraction, loop: bool) -> None:
     v = lambda name: ("var", name)
     a = lambda name: ("arg", name)
     plus = lambda left, right: ("+", left, right)
@@ -327,8 +327,7 @@ def _build_player_blocks(script: Any, frame_count: int, fps: Fraction) -> None:
     ]
     event = script.graph.add("event_whenflagclicked", top_level=True)
     body = [("hide",)]
-    body.extend([("forever", playback)])
-    # loop is authored below so the same code path can be selected by caller.
+    body.extend([("forever", playback)] if loop else playback)
     ids = script.body(body, event)
     if ids:
         script.graph.data[event]["next"] = ids[0]
@@ -370,7 +369,7 @@ def _make_project(video_data: list[str], palette_hex: list[str], fps: Fraction, 
     }
     list_ids = {name: base._uid() for name in contents}
     script = fit_sb3._Script(variable_ids, list_ids)
-    _build_player_blocks(script, len(video_data), fps)
+    _build_player_blocks(script, len(video_data), fps, loop)
     base._repair_parent_links(script.graph.data)
     base._validate_block_graph(script.graph.data)
 
