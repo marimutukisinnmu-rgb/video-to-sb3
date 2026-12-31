@@ -12,6 +12,7 @@ from video_to_sb3.pen_sb3 import (
     _build_color16_lookup,
     _quantize_color16,
     build_pen_sb3,
+    decode_pen_frame_record,
 )
 
 try:
@@ -109,8 +110,12 @@ class PenFit16CodecTests(unittest.TestCase):
 
             canvas = None
             for code, expected_frame in zip(video_data, expected):
-                canvas = decode_quadtree_frame(code, canvas)
-                np.testing.assert_array_equal(canvas, expected_frame)
+                canvas, _is_keyframe = decode_pen_frame_record(
+                    code, 480, 360, canvas
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(canvas, dtype=np.uint8), expected_frame
+                )
 
 
 if __name__ == "__main__":
