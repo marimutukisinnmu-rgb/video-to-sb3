@@ -23,10 +23,12 @@ def _positive_int(value: str) -> int:
 
 def _check_fit_options(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Fail before the long MP4 conversion, not after it."""
-    if args.palette != "fit":
+    if args.palette not in {"fit", "pen-fit16"}:
         if args.gpu or args.max_frame_chars is not None:
-            parser.error("--gpuと--max-frame-charsは--palette fit専用です。")
+            parser.error("--gpuは--palette pen-fit16 / fit専用、--max-frame-charsはfit専用です。")
         return
+    if args.palette == "pen-fit16" and args.max_frame_chars is not None:
+        parser.error("--max-frame-charsは--palette fit専用です。")
     if args.gpu:
         from .fit_sb3 import load_cupy
 
@@ -164,7 +166,8 @@ def build_pen_main(argv: list[str]) -> int:
     parser.add_argument("--threshold", type=int, default=128,
                         help="bwパレットの白黒しきい値（0〜255、既定: 128）")
     parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭に戻る")
-    parser.add_argument("--gpu", action="store_true", help="CUDA(CuPy)で圧縮する（--palette fit専用）")
+    parser.add_argument("--gpu", action="store_true", help="CUDA(CuPy)で16色量子化する（pen-fit16 / fit）")
+    parser.add_argument("--parallel-workers", type=int, default=0, help="RLE行エンコードのプロセス数（既定: CPUに応じて自動、0=自動）")
     parser.add_argument("--max-frame-chars", type=_positive_int, help="fitの1フレーム最大文字数（既定: 1500。小さいほど軽い）")
     parser.add_argument("--overwrite", action="store_true", help="既存の出力を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
@@ -204,10 +207,12 @@ def build_pen_main(argv: list[str]) -> int:
             loop=args.loop,
             gpu=args.gpu,
             max_frame_chars=args.max_frame_chars,
+            parallel_workers=args.parallel_workers,
             overwrite=args.overwrite,
             max_size_bytes=max_size,
             max_project_json_bytes=project_limit,
             progress_callback=progress,
+            parallel_workers=args.parallel_workers,
         )
         print("\n生成完了")
         print(f"SB3: {result.output_path}")
@@ -264,7 +269,8 @@ def convert_pen_main(argv: list[str]) -> int:
     parser.add_argument("--threshold", type=int, default=128,
                         help="bwパレットのしきい値（0〜255、既定: 128）")
     parser.add_argument("--loop", action="store_true", help="最後まで再生したら先頭へ戻る")
-    parser.add_argument("--gpu", action="store_true", help="CUDA(CuPy)で圧縮する（--palette fit専用）")
+    parser.add_argument("--gpu", action="store_true", help="CUDA(CuPy)で16色量子化する（pen-fit16 / fit）")
+    parser.add_argument("--parallel-workers", type=int, default=0, help="RLE行エンコードのプロセス数（既定: CPUに応じて自動、0=自動）")
     parser.add_argument("--max-frame-chars", type=_positive_int, help="fitの1フレーム最大文字数（既定: 1500。小さいほど軽い）")
     parser.add_argument("--overwrite", action="store_true", help="既存の出力SB3を上書きする")
     parser.add_argument("--max-size-mib", type=_positive_int,
