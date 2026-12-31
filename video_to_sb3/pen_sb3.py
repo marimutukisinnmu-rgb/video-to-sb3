@@ -390,9 +390,6 @@ def _encode_color16_rows(
     """Encode color16 using cost-selected RLE, local palettes, and 4-bit packing."""
     symbols = BW_COMPACT_ALPHABET
     encoded: list[str] = []
-
-    # (token, bits per pixel, maximum local colors, pixels per symbol)
-    # 1/2/3 bpp modes are useful for flat or locally limited-color regions.
     packing_modes = (
         (COLOR16_PACKED_1BIT, 1, 2, 6),
         (COLOR16_PACKED_2BIT, 2, 4, 3),
@@ -400,8 +397,6 @@ def _encode_color16_rows(
         (COLOR16_PACKED, 4, 16, 3),
     )
 
-    # A tile is eligible only when every pixel in its 8x8 area is unchanged.
-    # The row-oriented Scratch renderer consumes one compact marker per tile row.
     unchanged_tiles: list[list[bool]] | None = None
     if previous_rows is not None:
         tile_size = COLOR16_TILE_SIZE
@@ -418,40 +413,20 @@ def _encode_color16_rows(
                 previous_tiles = previous_array[
                     :tile_rows * tile_size, :tile_columns * tile_size
                 ].reshape(tile_rows, tile_size, tile_columns, tile_size)
-                tile_matches = np.all(
+                unchanged_tiles = np.all(
                     current_tiles == previous_tiles, axis=(1, 3)
-                )
-                # Keep the result as a compact 2D boolean matrix. Building a
-                # Python set of thousands of coordinate tuples for every
-                # frame was needlessly expensive.
-                unchanged_tiles = tile_matches.tolist()
+                ).tolist()
             else:
-                current_all = [
-                    row.tolist() if hasattr(row, "tolist") else row
-                    for row in rows
-                ]
-                previous_all = [
-                    row.tolist() if hasattr(row, "tolist") else row
-                    for row in previous_rows
-                ]
-                unchanged_tiles = [
-                    [False] * tile_columns for _ in range(tile_rows)
-                ]
+                unchanged_tiles = [[False] * tile_columns for _ in range(tile_rows)]
                 for tile_y in range(tile_rows):
                     y0 = tile_y * tile_size
                     for tile_x in range(tile_columns):
                         x0 = tile_x * tile_size
                         unchanged_tiles[tile_y][tile_x] = all(
-                            int(current_all[y][x]) == int(previous_all[y][x])
+                            int(rows[y][x]) == int(previous_rows[y][x])
                             for y in range(y0, y0 + tile_size)
                             for x in range(x0, x0 + tile_size)
                         )
-
-    def token_at(values: Any, previous_values: Any, position: int) -> int:
-        value = int(values[position])
-        if previous_values is not None and value == int(previous_values[position]):
-            return COLOR16_SKIP
-        return value
 
     def append_run_length(run_length: int) -> None:
         if run_length <= 65:
@@ -478,33 +453,21 @@ def _encode_color16_rows(
             digit_count += 1
         return 1 + digit_count
 
-    def rle_symbol_count(
-        values: Any,
-        previous_values: Any,
-        start: int,
-        end: int,
-    ) -> int:
+    def rle_symbol_count(tokens: list[int], start: int, end: int) -> int:
         count = 0
         position = start
         while position < end:
-            token = token_at(values, previous_values, position)
+            token = tokens[position]
             run_end = position + 1
-            while (
-                run_end < end
-                and token_at(values, previous_values, run_end) == token
-            ):
+            while run_end < end and tokens[run_end] == token:
                 run_end += 1
             run_length = run_end - position
-            count += (
-                1 if run_length <= 2
-                else 2 + run_length_symbol_count(run_length)
-            )
+            count += 1 if run_length <= 2 else 2 + run_length_symbol_count(run_length)
             position = run_end
         return count
 
     def append_packed_span(
-        values: Any,
-        previous_values: Any,
+        tokens: list[int],
         start: int,
         pixel_count: int,
         mode: tuple[int, int, int, int],
@@ -513,27 +476,20 @@ def _encode_color16_rows(
         token_code, bits_per_pixel, max_colors, pixels_per_symbol = mode
         encoded.extend((symbols[COLOR16_ESCAPE], symbols[token_code]))
         append_run_length(pixel_count)
-
         if bits_per_pixel < 4:
-            # Store the local-to-global palette table as raw 4-bit palette IDs.
             encoded.extend(symbols[color] for color in palette_map)
-            encoded.extend(
-                symbols[0] for _ in range(max_colors - len(palette_map))
-            )
+            encoded.extend(symbols[0] for _ in range(max_colors - len(palette_map)))
             local_lookup = {color: index for index, color in enumerate(palette_map)}
-            for offset in range(start, start + pixel_count, pixels_per_symbol):
+            stop = start + pixel_count
+            for offset in range(start, stop, pixels_per_symbol):
                 packed = 0
                 for position in range(offset, offset + pixels_per_symbol):
-                    local_index = local_lookup[token_at(values, previous_values, position)]
-                    packed = (packed << bits_per_pixel) | local_index
+                    packed = (packed << bits_per_pixel) | local_lookup[tokens[position]]
                 encoded.append(symbols[packed])
             return
-
-        # Full 16-color mode: three 4-bit palette IDs fit in two 6-bit symbols.
-        for offset in range(start, start + pixel_count, 3):
-            color0 = token_at(values, previous_values, offset)
-            color1 = token_at(values, previous_values, offset + 1)
-            color2 = token_at(values, previous_values, offset + 2)
+        stop = start + pixel_count
+        for offset in range(start, stop, 3):
+            color0, color1, color2 = tokens[offset:offset + 3]
             first = (color0 << 2) | (color1 >> 2)
             second = ((color1 & 0x03) << 4) | color2
             encoded.append(symbols[first])
@@ -549,24 +505,33 @@ def _encode_color16_rows(
         if previous_values is not None and values == previous_values:
             encoded.append(symbols[COLOR16_ROW_SKIP])
             continue
+
+        # Materialize the delta-token row once. The former implementation called
+        # token_at() repeatedly inside every RLE and packing candidate scan,
+        # multiplying Python-level per-pixel work several times per frame.
+        if previous_values is None:
+            tokens = [int(value) for value in values]
+        else:
+            tokens = [
+                COLOR16_SKIP if int(value) == int(old) else int(value)
+                for value, old in zip(values, previous_values)
+            ]
+
         x = 0
         while x < width:
-            token = token_at(values, previous_values, x)
-
-            # One marker means: preserve this aligned 8x8 tile from the prior frame.
-            # Use it for at most two adjacent tiles; three or more are cheaper as one RLE skip.
+            token = tokens[x]
             tile_row_index = y // COLOR16_TILE_SIZE
             tile_column_index = x // COLOR16_TILE_SIZE
             if (
-                previous_values is not None
+                token == COLOR16_SKIP
                 and unchanged_tiles is not None
                 and x % COLOR16_TILE_SIZE == 0
                 and tile_row_index < len(unchanged_tiles)
                 and tile_column_index < len(unchanged_tiles[tile_row_index])
                 and unchanged_tiles[tile_row_index][tile_column_index]
             ):
-                tile_count = 0
                 tile_row = unchanged_tiles[tile_row_index]
+                tile_count = 0
                 while (
                     tile_count < 3
                     and tile_column_index + tile_count < len(tile_row)
@@ -574,106 +539,80 @@ def _encode_color16_rows(
                 ):
                     tile_count += 1
                 if 1 <= tile_count <= 2:
-                    encoded.extend(
-                        symbols[COLOR16_TILE_SKIP] for _ in range(tile_count)
-                    )
+                    encoded.extend(symbols[COLOR16_TILE_SKIP] for _ in range(tile_count))
                     x += tile_count * COLOR16_TILE_SIZE
                     continue
 
             if token != COLOR16_SKIP:
-                # Only contiguous changed pixels can be packed. Delta Skip
-                # spans remain explicit so the previous frame is preserved.
                 segment_end = x
-                while (
-                    segment_end < width
-                    and token_at(values, previous_values, segment_end) != COLOR16_SKIP
-                ):
+                while segment_end < width and tokens[segment_end] != COLOR16_SKIP:
                     segment_end += 1
-
-                original_rle_cost = rle_symbol_count(
-                    values, previous_values, x, segment_end
-                )
+                original_rle_cost = rle_symbol_count(tokens, x, segment_end)
                 best_candidate: tuple[
                     int, int, tuple[int, int, int, int], list[int]
                 ] | None = None
 
                 for mode in packing_modes:
-                    token_code, bits_per_pixel, max_colors, pixels_per_symbol = mode
+                    _token_code, bits_per_pixel, max_colors, pixels_per_symbol = mode
                     seen: list[int] = []
                     seen_set: set[int] = set()
                     prefix_end = x
                     while prefix_end < segment_end:
-                        color = token_at(values, previous_values, prefix_end)
+                        color = tokens[prefix_end]
                         if color not in seen_set:
                             if len(seen) >= max_colors:
                                 break
                             seen.append(color)
                             seen_set.add(color)
                         prefix_end += 1
-
-                    packed_pixels = (
-                        (prefix_end - x) // pixels_per_symbol
-                    ) * pixels_per_symbol
+                    packed_pixels = ((prefix_end - x) // pixels_per_symbol) * pixels_per_symbol
                     if packed_pixels < COLOR16_PACK_MIN_PIXELS:
                         continue
-
                     if bits_per_pixel < 4:
-                        palette_map: list[int] = []
+                        palette_map = []
                         palette_seen: set[int] = set()
                         for position in range(x, x + packed_pixels):
-                            color = token_at(values, previous_values, position)
+                            color = tokens[position]
                             if color not in palette_seen:
                                 palette_seen.add(color)
                                 palette_map.append(color)
                     else:
                         palette_map = []
-
                     payload_symbols = (
                         packed_pixels // pixels_per_symbol
-                        if bits_per_pixel < 4
-                        else (packed_pixels // 3) * 2
+                        if bits_per_pixel < 4 else (packed_pixels // 3) * 2
                     )
                     suffix_cost = rle_symbol_count(
-                        values, previous_values, x + packed_pixels, segment_end
+                        tokens, x + packed_pixels, segment_end
                     )
-                    map_metadata_symbols = max_colors if bits_per_pixel < 4 else 0
+                    metadata_symbols = max_colors if bits_per_pixel < 4 else 0
                     candidate_cost = (
                         2 + run_length_symbol_count(packed_pixels)
-                        + map_metadata_symbols + payload_symbols + suffix_cost
+                        + metadata_symbols + payload_symbols + suffix_cost
                     )
                     if candidate_cost < original_rle_cost and (
-                        best_candidate is None
-                        or candidate_cost < best_candidate[0]
+                        best_candidate is None or candidate_cost < best_candidate[0]
                     ):
-                        best_candidate = (
-                            candidate_cost, packed_pixels, mode, palette_map
-                        )
+                        best_candidate = (candidate_cost, packed_pixels, mode, palette_map)
 
                 if best_candidate is not None:
                     _cost, packed_pixels, mode, palette_map = best_candidate
-                    append_packed_span(
-                        values, previous_values, x, packed_pixels, mode, palette_map
-                    )
+                    append_packed_span(tokens, x, packed_pixels, mode, palette_map)
                     x += packed_pixels
                     continue
 
             end = x + 1
-            while (
-                end < width
-                and token_at(values, previous_values, end) == token
-            ):
+            while end < width and tokens[end] == token:
                 end += 1
             run_length = end - x
             encoded_token = 0 if token == COLOR16_SKIP else token + 1
             if run_length <= 2:
                 encoded.append(symbols[encoded_token * 2 + run_length - 1])
             else:
-                encoded.append(symbols[COLOR16_ESCAPE])
-                encoded.append(symbols[encoded_token])
+                encoded.extend((symbols[COLOR16_ESCAPE], symbols[encoded_token]))
                 append_run_length(run_length)
             x = end
     return "".join(encoded)
-
 
 def _decode_color16_frame_record(
     code: str,
