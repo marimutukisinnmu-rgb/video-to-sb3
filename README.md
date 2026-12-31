@@ -104,7 +104,14 @@ python -m video_to_sb3 convert-pen input.mp4 -o output_pen_fit16.sb3 --palette p
 - 量子化後のピクセルを平均化・間引き・省略しません。差分スキップは直前フレームと完全一致する画素・領域だけに使います。
 - 描画は本家Scratch標準Pen拡張のみです。Stamp・動画コスチューム・コスチューム切替は使用しません。
 - 既存のcolor16と同じ圧縮・描画プレイヤーを使うため、四分木版より容量を抑えやすくなります。ただし、動画内容によっては5MBを超えることがあります。
-- `--gpu` と `--max-frame-chars` は使用しません。NumPyが必要です。
+- `--gpu` を指定するとCuPyで16色量子化をGPU実行します。`--parallel-workers` でRLE行エンコードのプロセス数を指定でき、省略時（または0）はCPUに応じて最大4プロセスを使います。NumPyが必要です。
+
+```powershell
+python -m pip install "cupy-cuda12x[ctk]"
+python -m video_to_sb3 convert-pen input.mp4 -o output_pen_fit16.sb3 --palette pen-fit16 --scale 1 --every 1 --size 5000000 --gpu --parallel-workers 4
+```
+
+`--gpu` は量子化処理に使い、行エンコードはCPUプロセスへ分散します。GPUが速くなるかは転送時間や動画内容にも左右されるため、CPUのみの実行とも比較してください。
 
 このモードの「1px精度」は、元RGBを完全再現する意味ではなく、適応16色へ量子化した後の各画素を1つも省略せず保持する意味です。
 
