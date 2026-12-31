@@ -2,7 +2,7 @@ name: Python and player tests
 
 on:
   push:
-    branches: [main, feature/one-command-mp4-to-pen-sb3]
+    branches: [main, feature/one-command-mp4-to-pen-sb3, feature/pen-fit16-lossless]
   pull_request:
   workflow_dispatch:
 
