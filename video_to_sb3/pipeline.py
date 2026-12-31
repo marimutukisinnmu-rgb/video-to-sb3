@@ -134,6 +134,7 @@ def convert_video_to_pen_sb3(
     status_callback: StatusCallback | None = None,
     gpu: bool = False,
     max_frame_chars: int | None = None,
+    parallel_workers: int = 0,
 ) -> VideoToPenResult:
     """Build a Pen-only SB3, keeping a validated VTSB3 for later retries.
 
@@ -276,6 +277,7 @@ def convert_video_to_pen_sb3(
         progress_callback=pen_progress_callback,
         **({"gpu": True} if gpu else {}),
         **({"max_frame_chars": max_frame_chars} if max_frame_chars is not None else {}),
+        parallel_workers=parallel_workers,
     )
 
     _atomic_write_json(state_path, {
