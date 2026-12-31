@@ -91,6 +91,24 @@ py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --palette fit --gpu
 
 `bench_fit.py` は同じ100フレームをCPUとGPUで圧縮して時間を表示します。速い方を使ってください。初回はGPUカーネルのコンパイルで開始が遅くなります。
 
+## 1px精度を維持する16色四分木Penモード `--palette pen-fit16`
+
+Stampを使わず、`color16` と同じ16色パレット生成・各ピクセルの量子化を行い、四分木でデータを圧縮するモードです。
+
+```powershell
+python -m video_to_sb3 convert-pen input.mp4 -o output_pen_fit16.sb3 --palette pen-fit16 --scale 1 --every 1 --size 5000000
+```
+
+- 入力は480×360固定、`--scale 1` 専用です。各フレームの480×360画素すべてを16色へ量子化します。
+- 四分木で領域をまとめるのは、その領域内の量子化済み画素が**すべて同じ色番号**の場合だけです。1画素でも異なる場合はさらに分割し、最終的に1×1画素まで保持します。領域平均や色の近似、画素の間引きはしません。
+- 前フレームと完全に同じ領域だけを差分スキップします。変化したピクセルは必ず新しい色で描画します。
+- 矩形領域は水平の1px Penストロークで塗ります。`pen_stamp` とコスチューム切替ブロックは生成せず、拡張機能はPenのみです。
+- `--every 1` なら全フレームを保持します。NumPyが必要です。GPUオプションと `--max-frame-chars` は使いません。
+- `--size 5000000` はproject.jsonの上限です。完全な1pxデータが上限に収まらない場合、品質を下げずにエラーで停止します。すべての動画を5MB以内にできる保証はありません。
+- Stamp方式より描画命令が多くなるため、Scratch上での再生が重くなる場合があります。
+
+このモードの「1px精度」は、元RGBを完全再現する意味ではなく、既存`color16`と同じ16色量子化結果を1画素も省略せず保持する意味です。
+
 ## 本家Scratch Penプレイヤーを生成する
 
 まず動作確認用の小さなデモSB3を生成するには:
@@ -153,7 +171,7 @@ py -m video_to_sb3 convert-pen input.mp4 -o output_pen.sb3 --palette bw --scale 
 |---|---:|---|
 | `--scale` | 2 | 縮小率。1なら480×360、4なら120×90 |
 | `--every` | 1 | 何フレームごとに1枚採用するか |
-| `--palette` | color16 | `color16`、`bw`、`three-tone`、`ordered` |
+| `--palette` | color16 | `color16`、`bw`、`three-tone`、`ordered`、`fit`、`pen-fit16` |
 | `--threshold` | 128 | `bw` の白黒しきい値（0〜255） |
 | `--loop` | off | 最後まで再生したら先頭へ戻る |
 | `--size` | 5,000,000 | project.jsonのサイズ上限をバイト単位で指定 |
