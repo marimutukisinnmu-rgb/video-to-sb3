@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ProcessPoolExecutor
 import json
 import os
 import tempfile
@@ -337,6 +338,7 @@ def _quantize_color16(
     *,
     scale: int,
     lookup: list[int],
+    xp: Any = None,
 ) -> tuple[Any, int, int]:
     """Downsample RGB24 and map it to an adaptive 16-color palette."""
     if width < 1 or height < 1 or width % scale or height % scale:
@@ -347,13 +349,24 @@ def _quantize_color16(
         raise PenSB3Error("カラー16色の変換テーブルが不正です。")
     out_width, out_height = width // scale, height // scale
     np = _numpy()
+    if xp is not None:
+        if np is None:
+            raise PenSB3Error("GPU量子化にはNumPyも必要です。")
+        pixels = xp.asarray(np.frombuffer(rgb, dtype=np.uint8).reshape(height, width, 3))
+        if scale > 1:
+            pixels = pixels.reshape(out_height, scale, out_width, scale, 3)
+            pixels = xp.floor(pixels.astype(xp.float32).mean(axis=(1, 3)) + 0.5).astype(xp.uint8)
+        indices = (
+            (pixels[:, :, 0].astype(xp.uint16) >> 4) * 256
+            + (pixels[:, :, 1].astype(xp.uint16) >> 4) * 16
+            + (pixels[:, :, 2].astype(xp.uint16) >> 4)
+        )
+        return xp.asnumpy(xp.take(xp.asarray(lookup, dtype=xp.uint8), indices)), out_width, out_height
     if np is not None:
         pixels = np.frombuffer(rgb, dtype=np.uint8).reshape(height, width, 3)
         if scale > 1:
             pixels = pixels.reshape(out_height, scale, out_width, scale, 3)
-            pixels = np.floor(
-                pixels.astype(np.float32).mean(axis=(1, 3)) + 0.5
-            ).astype(np.uint8)
+            pixels = np.floor(pixels.astype(np.float32).mean(axis=(1, 3)) + 0.5).astype(np.uint8)
         indices = (
             (pixels[:, :, 0].astype(np.uint16) >> 4) * 256
             + (pixels[:, :, 1].astype(np.uint16) >> 4) * 16
@@ -386,8 +399,13 @@ def _encode_color16_rows(
     width: int,
     *,
     previous_rows: Any = None,
+    executor: ProcessPoolExecutor | None = None,
 ) -> str:
     """Encode color16 using cost-selected RLE, local palettes, and 4-bit packing."""
+    if executor is not None and len(rows) >= 80:
+        chunks = [(start, min(start + 40, len(rows))) for start in range(0, len(rows), 40)]
+        jobs = [(rows[a:b], width, None if previous_rows is None else previous_rows[a:b]) for a, b in chunks]
+        return "".join(executor.map(_encode_color16_rows_chunk, jobs))
     symbols = BW_COMPACT_ALPHABET
     encoded: list[str] = []
     packing_modes = (
@@ -613,6 +631,11 @@ def _encode_color16_rows(
                 append_run_length(run_length)
             x = end
     return "".join(encoded)
+
+def _encode_color16_rows_chunk(job: tuple[Any, int, Any]) -> str:
+    rows, width, previous_rows = job
+    return _encode_color16_rows(rows, width, previous_rows=previous_rows)
+
 
 def _decode_color16_frame_record(
     code: str,
@@ -1002,6 +1025,8 @@ def encode_pen_frame_record(
     force_keyframe: bool = False,
     color_palette: list[tuple[int, int, int]] | None = None,
     color_lookup: list[int] | None = None,
+    xp: Any = None,
+    executor: ProcessPoolExecutor | None = None,
 ) -> tuple[str, Any]:
     """Encode a full or temporal-delta Pen frame using the selected compact codec.
 
@@ -1016,7 +1041,7 @@ def encode_pen_frame_record(
         if color_lookup is None:
             color_lookup = _build_color16_lookup(color_palette)
         rows, out_width, out_height = _quantize_color16(
-            rgb, width, height, scale=scale, lookup=color_lookup
+            rgb, width, height, scale=scale, lookup=color_lookup, xp=xp
         )
         if previous_rows is not None:
             if len(previous_rows) != out_height or any(
@@ -1032,10 +1057,10 @@ def encode_pen_frame_record(
                 )
                 if identical:
                     return "R017", rows
-        full_body = _encode_color16_rows(rows, out_width)
+        full_body = _encode_color16_rows(rows, out_width, executor=executor)
         if previous_rows is not None and not force_keyframe:
             delta_body = _encode_color16_rows(
-                rows, out_width, previous_rows=previous_rows
+                rows, out_width, previous_rows=previous_rows, executor=executor
             )
             if len(delta_body) < len(full_body):
                 return "E017" + delta_body, rows
@@ -3801,6 +3826,7 @@ def build_pen_sb3(
     progress_callback: ProgressCallback | None = None,
     gpu: bool = False,
     max_frame_chars: int | None = None,
+    parallel_workers: int = 0,
 ) -> PenSB3Result:
     """Build an SB3 that uses only the official Scratch Pen extension.
 
@@ -3816,14 +3842,15 @@ def build_pen_sb3(
         # mature color16 row codec (RLE + delta + local bit packing + tile skips)
         # instead of the much larger quadtree token stream. Both preserve every
         # pixel after the same adaptive 16-color quantization.
-        if gpu or max_frame_chars is not None:
-            raise PenSB3Error("--gpuと--max-frame-charsは--palette fit専用です。")
+        if max_frame_chars is not None:
+            raise PenSB3Error("--max-frame-charsは--palette fit専用です。")
         result = build_pen_sb3(
             input_path, output_path, palette="color16", threshold=threshold,
             scale=scale, every=every, loop=loop, overwrite=overwrite,
             max_size_bytes=max_size_bytes,
             max_project_json_bytes=max_project_json_bytes,
-            progress_callback=progress_callback,
+            progress_callback=progress_callback, gpu=gpu,
+            parallel_workers=parallel_workers,
         )
         return replace(result, palette="pen-fit16")
     if palette == "fit":
@@ -3836,8 +3863,10 @@ def build_pen_sb3(
             progress_callback=progress_callback, gpu=gpu,
             max_frame_chars=max_frame_chars,
         )
-    if gpu:
-        raise PenSB3Error("--gpuは--palette fit専用です。")
+    if gpu and palette != "color16":
+        raise PenSB3Error("--gpuは--palette color16 / pen-fit16専用です。")
+    if parallel_workers < 0:
+        raise PenSB3Error("parallel_workersは0以上で指定してください。")
     source = Path(input_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
     if not source.is_file():
@@ -3871,6 +3900,12 @@ def build_pen_sb3(
         color_palette_rgb: list[tuple[int, int, int]] | None = None
         color_lookup: list[int] | None = None
         color_palette_hex: list[str] | None = None
+        xp = None
+        if gpu:
+            from .fit_sb3 import load_cupy
+            xp, gpu_name = load_cupy()
+            import sys
+            print(f"\\n[color16] GPUを使用: {gpu_name}", file=sys.stderr, flush=True)
         if palette == "color16":
             color_palette_rgb = _build_adaptive_color16_palette(
                 source, scale=scale
@@ -3906,38 +3941,44 @@ def build_pen_sb3(
             encoded_bytes = 0
             last_report = -1
             previous_palette_rows = None
-            for frame_index, rgb in enumerate(reader.frames()):
-                if frame_index % every:
-                    continue
-                code, current_palette_rows = encode_pen_frame_record(
-                    rgb, header.width, header.height,
-                    palette=palette, threshold=threshold, scale=scale,
-                    previous_rows=previous_palette_rows,
-                    # Pen playback is strictly sequential. Only its first
-                    # frame must be self-contained; source VTSB3 keyframes do
-                    # not need to reset the native Pen delta chain.
-                    force_keyframe=(len(video_data) == 0),
-                    color_palette=color_palette_rgb,
-                    color_lookup=color_lookup,
-                )
-                video_data.append(code)
-                previous_palette_rows = current_palette_rows
-                encoded_bytes += len(code.encode("ascii"))
-                if max_project_json_bytes is not None:
-                    # JSON adds quotes and commas to each item. Keep a small reserve
-                    # for the fixed block graph so oversized projects fail early.
-                    approximate_json_size = encoded_bytes + 2 * len(video_data) + 128 * 1024
-                    if approximate_json_size > max_project_json_bytes:
-                        raise PenSB3Error(
-                            "動画データだけでScratchのproject.json上限に近づきました。"
-                            f"概算 {approximate_json_size:,} / {max_project_json_bytes:,} bytes。"
-                            " --scaleを大きくするか、--everyでフレームを間引いてください。"
-                        )
-                if progress_callback is not None and (
-                    frame_index + 1 == header.frame_count or frame_index - last_report >= 30
-                ):
-                    progress_callback(frame_index + 1, header.frame_count, encoded_bytes)
-                    last_report = frame_index
+            worker_count = parallel_workers or min(4, max(1, (os.cpu_count() or 2) - 1))
+            pool_context = ProcessPoolExecutor(max_workers=worker_count) if palette == "color16" and worker_count > 1 else None
+            try:
+                for frame_index, rgb in enumerate(reader.frames()):
+                    if frame_index % every:
+                        continue
+                    code, current_palette_rows = encode_pen_frame_record(
+                        rgb, header.width, header.height,
+                        palette=palette, threshold=threshold, scale=scale,
+                        previous_rows=previous_palette_rows,
+                        # Pen playback is strictly sequential. Only its first
+                        # frame must be self-contained; source VTSB3 keyframes do
+                        # not need to reset the native Pen delta chain.
+                        force_keyframe=(len(video_data) == 0),
+                        color_palette=color_palette_rgb,
+                        color_lookup=color_lookup, xp=xp, executor=pool_context,
+                    )
+                    video_data.append(code)
+                    previous_palette_rows = current_palette_rows
+                    encoded_bytes += len(code.encode("ascii"))
+                    if max_project_json_bytes is not None:
+                        # JSON adds quotes and commas to each item. Keep a small reserve
+                        # for the fixed block graph so oversized projects fail early.
+                        approximate_json_size = encoded_bytes + 2 * len(video_data) + 128 * 1024
+                        if approximate_json_size > max_project_json_bytes:
+                            raise PenSB3Error(
+                                "動画データだけでScratchのproject.json上限に近づきました。"
+                                f"概算 {approximate_json_size:,} / {max_project_json_bytes:,} bytes。"
+                                " --scaleを大きくするか、--everyでフレームを間引いてください。"
+                            )
+                    if progress_callback is not None and (
+                        frame_index + 1 == header.frame_count or frame_index - last_report >= 30
+                    ):
+                        progress_callback(frame_index + 1, header.frame_count, encoded_bytes)
+                        last_report = frame_index
+            finally:
+                if pool_context is not None:
+                    pool_context.shutdown(wait=True)
             if len(video_data) != selected_count:
                 raise PenSB3Error(
                     f"選択フレーム数が一致しません: {len(video_data)} != {selected_count}"
