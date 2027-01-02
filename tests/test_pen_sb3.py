@@ -682,13 +682,29 @@ class BWCompactEncodingTests(unittest.TestCase):
             self.make_bw_rgb(changed), width, len(changed),
             palette="bw", scale=1, previous_rows=previous_rows,
         )
-        self.assertTrue(delta.startswith("D001"))
+        self.assertTrue(delta.startswith("D002"))
         decoded, is_keyframe = decode_pen_frame_record(
             delta, width, len(changed), previous_rows
         )
         self.assertFalse(is_keyframe)
         self.assertEqual(decoded, changed)
         self.assertEqual(current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows, changed)
+
+    def test_bw_hybrid_references_identical_frames(self):
+        rows = [[0, 1, 1, 0] * 30 for _ in range(3)]
+        _first, previous_rows = encode_pen_frame_record(
+            self.make_bw_rgb(rows), 120, 3, palette="bw", scale=1
+        )
+        same, _same_rows = encode_pen_frame_record(
+            self.make_bw_rgb(rows), 120, 3, palette="bw", scale=1,
+            previous_rows=previous_rows,
+        )
+        self.assertEqual(same, "R002")
+        decoded, is_keyframe = decode_pen_frame_record(
+            same, 120, 3, previous_rows
+        )
+        self.assertFalse(is_keyframe)
+        self.assertEqual(decoded, rows)
 
     def test_bw_hybrid_falls_back_to_b001_for_dense_changes(self):
         rows = [[0, 1] * 120 for _ in range(4)]
@@ -815,8 +831,8 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertEqual(palette_entry[1], ["#000000", "#ffffff"])
             self.assertEqual(len(video_entry[1]), 3)
             self.assertTrue(video_entry[1][0].startswith("B001"))
-            self.assertTrue(video_entry[1][1].startswith("D001"))
-            self.assertTrue(video_entry[1][2].startswith(("B001", "D001")))
+            self.assertEqual(video_entry[1][1], "R002")
+            self.assertTrue(video_entry[1][2].startswith(("B001", "D002")))
             opcodes = {block["opcode"] for block in sprite["blocks"].values()}
             self.assertIn("data_itemnumoflist", opcodes)
             self.assertIn("data_itemoflist", opcodes)
@@ -829,6 +845,10 @@ class PenSB3BuilderTests(unittest.TestCase):
             self.assertIn("draw B001 frame width %s height %s pixel %s code %s", proccodes)
             self.assertIn("draw compact frame width %s height %s pixel %s code %s", proccodes)
             self.assertIn("draw frame width %s height %s pixel %s code %s", proccodes)
+            self.assertTrue(any(
+                block.get("opcode") == "operator_letter_of"
+                for block in sprite["blocks"].values()
+            ))
             self.assertEqual(result.palette, "bw")
             _validate_project(project, 3)
 
