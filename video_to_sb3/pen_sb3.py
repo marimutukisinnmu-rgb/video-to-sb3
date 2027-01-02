@@ -1108,9 +1108,24 @@ def encode_pen_frame_record(
     if out_width > 999:
         raise PenSB3Error("RLE形式は幅999ピクセルまでです。")
     if palette == "bw":
-        # Monochrome rows alternate colors, so storing a color for every run
-        # is redundant. This format is deliberately keyframe-only.
-        return "B001" + _encode_bw_compact_rows(rows, out_width, out_height), rows
+        # Keep the monochrome image strictly binary, but use the compact
+        # temporal-delta codec shared with three-tone/ordered. The previous
+        # B001 alternating-run format remains readable by the decoder; new
+        # projects use F001 keyframes and D001 deltas so unchanged pixels are
+        # copied from the previous displayed frame instead of being re-sent.
+        if previous_rows is not None and (
+            len(previous_rows) != out_height
+            or any(len(previous_rows[y]) != out_width for y in range(out_height))
+        ):
+            raise PenSB3Error("差分元フレームのサイズが一致しません。")
+        full_body = _encode_compact_palette_rows(rows, out_width)
+        if previous_rows is not None and not force_keyframe:
+            delta_body = _encode_compact_palette_rows(
+                rows, out_width, previous_rows=previous_rows
+            )
+            if len(delta_body) < len(full_body):
+                return "D001" + delta_body, rows
+        return "F001" + full_body, rows
     if previous_rows is not None:
         if len(previous_rows) != out_height:
             raise PenSB3Error("差分元フレームの高さが一致しません。")
@@ -3996,7 +4011,9 @@ def build_pen_sb3(
                 pixel_size=pixel_size_x,
                 fps=fps,
                 loop=loop,
-                bw_compact=(palette == "bw"),
+                # BW now uses the shared F001/D001 delta player. The
+                # legacy B001 decoder is retained for backward compatibility.
+                bw_compact=False,
                 compact_codec=True,
                 color_palette=color_palette_hex,
             )
