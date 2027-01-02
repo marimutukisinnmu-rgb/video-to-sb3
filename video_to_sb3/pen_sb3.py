@@ -993,13 +993,22 @@ def _encode_bw_delta_rows(
     """Encode BW deltas, using one reserved symbol for each unchanged row."""
     symbols = BW_COMPACT_ALPHABET
     encoded: list[str] = []
+    np = _numpy()
+    if np is not None and isinstance(rows, np.ndarray) and isinstance(previous_rows, np.ndarray):
+        unchanged_rows = np.all(rows == previous_rows, axis=1).tolist()
+    else:
+        unchanged_rows = []
+        for y in range(height):
+            current = rows[y].tolist() if hasattr(rows[y], "tolist") else rows[y]
+            previous = (
+                previous_rows[y].tolist()
+                if hasattr(previous_rows[y], "tolist") else previous_rows[y]
+            )
+            unchanged_rows.append(
+                all(int(current[x]) == int(previous[x]) for x in range(width))
+            )
     for y in range(height):
-        current = rows[y].tolist() if hasattr(rows[y], "tolist") else rows[y]
-        previous = (
-            previous_rows[y].tolist()
-            if hasattr(previous_rows[y], "tolist") else previous_rows[y]
-        )
-        if all(int(current[x]) == int(previous[x]) for x in range(width)):
+        if unchanged_rows[y]:
             # Token 2 is impossible in a 2-color BW delta, so its 3-pixel
             # code is reserved as a one-symbol whole-row copy instruction.
             encoded.append(symbols[BW_DELTA_ROW_SKIP])
@@ -1016,7 +1025,7 @@ def _decode_compact_palette_frame(
     height: int,
     previous_rows: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], bool]:
-    """Decode F001/D001 compact palette records."""
+    """Decode F001/D001/D002 compact palette records."""
     is_keyframe = code.startswith("F001")
     is_bw_delta = code.startswith("D002")
     if not is_keyframe and not code.startswith(("D001", "D002")):
@@ -1155,10 +1164,13 @@ def encode_pen_frame_record(
             raise PenSB3Error("差分元フレームのサイズが一致しません。")
         full_body = _encode_bw_compact_rows(rows, out_width, out_height)
         if previous_rows is not None and not force_keyframe:
-            identical = all(
-                all(int(rows[y][x]) == int(previous_rows[y][x]) for x in range(out_width))
-                for y in range(out_height)
-            )
+            if hasattr(rows, "shape") and hasattr(previous_rows, "shape"):
+                identical = bool((rows == previous_rows).all())
+            else:
+                identical = all(
+                    all(int(rows[y][x]) == int(previous_rows[y][x]) for x in range(out_width))
+                    for y in range(out_height)
+                )
             if identical:
                 return "R002", rows
             delta_body = _encode_bw_delta_rows(
