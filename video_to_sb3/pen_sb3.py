@@ -1067,9 +1067,9 @@ def encode_pen_frame_record(
     """Encode a full or temporal-delta Pen frame using the selected compact codec.
 
     color16 writes C017/E017 variable-length runs with an adaptive 16-color
-    palette. C016/E016 records remain readable. Three-tone, ordered, and new
-    BW output use F001/D001 temporal-delta records; legacy B001 BW records
-    remain readable for backward compatibility.
+    palette. C016/E016 records remain readable. Three-tone and ordered use
+    F001/D001 records. BW chooses between compact B001 full frames and D001
+    temporal deltas, keeping the smaller representation for each frame.
     """
 
     if palette == "color16":
@@ -1109,24 +1109,23 @@ def encode_pen_frame_record(
     if out_width > 999:
         raise PenSB3Error("RLE形式は幅999ピクセルまでです。")
     if palette == "bw":
-        # Keep the monochrome image strictly binary, but use the compact
-        # temporal-delta codec shared with three-tone/ordered. The previous
-        # B001 alternating-run format remains readable by the decoder; new
-        # projects use F001 keyframes and D001 deltas so unchanged pixels are
-        # copied from the previous displayed frame instead of being re-sent.
+        # B001 uses alternating black/white runs and is substantially denser
+        # than the generic 2-bit palette codec for monochrome images. Compare
+        # every candidate delta against that true BW baseline, not against the
+        # larger generic F001 representation.
         if previous_rows is not None and (
             len(previous_rows) != out_height
             or any(len(previous_rows[y]) != out_width for y in range(out_height))
         ):
             raise PenSB3Error("差分元フレームのサイズが一致しません。")
-        full_body = _encode_compact_palette_rows(rows, out_width)
+        full_body = _encode_bw_compact_rows(rows, out_width, out_height)
         if previous_rows is not None and not force_keyframe:
             delta_body = _encode_compact_palette_rows(
                 rows, out_width, previous_rows=previous_rows
             )
             if len(delta_body) < len(full_body):
                 return "D001" + delta_body, rows
-        return "F001" + full_body, rows
+        return "B001" + full_body, rows
     if previous_rows is not None:
         if len(previous_rows) != out_height:
             raise PenSB3Error("差分元フレームの高さが一致しません。")
@@ -1704,7 +1703,7 @@ def _build_compact_play_frame_procedure(
 ) -> tuple[str, list[str]]:
     """Build a native Scratch decoder for F001/D001 2-bit run records."""
     definition, _prototype, arg_ids = _add_procedure_header(
-        graph, "draw frame width %s height %s pixel %s code %s",
+        graph, "draw compact frame width %s height %s pixel %s code %s",
         ["width", "height", "pixel", "code"], warp=True, top_level=True,
     )
     graph.data[definition]["y"] = top_y
@@ -3021,7 +3020,7 @@ def _build_bw_compact_play_frame_procedure(
 ) -> tuple[str, list[str]]:
     """Build a Scratch-native player for B001 alternating-run monochrome data."""
     definition, _prototype, arg_ids = _add_procedure_header(
-        graph, "draw frame width %s height %s pixel %s code %s",
+        graph, "draw B001 frame width %s height %s pixel %s code %s",
         ["width", "height", "pixel", "code"], warp=True, top_level=True,
     )
     graph.data[definition]["y"] = top_y
@@ -3368,6 +3367,69 @@ def _call_mutation(proccode: str, arg_ids: list[str]) -> dict[str, Any]:
     }
 
 
+def _build_bw_hybrid_wrapper(
+    graph: _Blocks,
+    bw_arg_ids: list[str],
+    compact_arg_ids: list[str],
+    *,
+    top_y: int,
+) -> tuple[str, list[str]]:
+    """Dispatch B001 keyframes to the BW player and D001 deltas to the compact player."""
+    definition, _prototype, arg_ids = _add_procedure_header(
+        graph, "draw frame width %s height %s pixel %s code %s",
+        ["width", "height", "pixel", "code"], warp=True, top_level=True,
+    )
+    graph.data[definition]["y"] = top_y
+
+    code_arg = _arg(graph, definition, "code")
+    first_char = graph.reporter(
+        "operator_letter_of", definition,
+        inputs={"STRING": _reporter_input(code_arg, 10, ""),
+                "LETTER": _num(1)},
+    )
+    is_bw_keyframe = graph.reporter(
+        "operator_equals", definition,
+        inputs={"OPERAND1": _reporter_input(first_char, 10, "B"),
+                "OPERAND2": _num("B", 10)},
+    )
+    dispatch = graph.add(
+        "control_if_else", parent=definition,
+        inputs={"CONDITION": [2, is_bw_keyframe]},
+    )
+
+    def add_call(parent: str, proccode: str, callee_ids: list[str]) -> str:
+        call = graph.add(
+            "procedures_call", parent=parent,
+            mutation=_call_mutation(proccode, callee_ids),
+        )
+        names = ("width", "height", "pixel", "code")
+        defaults = ("1", "1", "1", "")
+        shadows = (4, 4, 4, 10)
+        graph.data[call]["inputs"] = {
+            callee_id: _reporter_input(
+                _arg(graph, call, name), shadow, default
+            )
+            for callee_id, name, shadow, default
+            in zip(callee_ids, names, shadows, defaults)
+        }
+        return call
+
+    bw_call = add_call(
+        dispatch,
+        "draw B001 frame width %s height %s pixel %s code %s",
+        bw_arg_ids,
+    )
+    compact_call = add_call(
+        dispatch,
+        "draw compact frame width %s height %s pixel %s code %s",
+        compact_arg_ids,
+    )
+    graph.substack(dispatch, "SUBSTACK", bw_call)
+    graph.substack(dispatch, "SUBSTACK2", compact_call)
+    graph.chain(definition, [dispatch])
+    return definition, arg_ids
+
+
 def _build_main_script(
     graph: _Blocks,
     variable_ids: dict[str, str],
@@ -3659,16 +3721,23 @@ def _make_project(
             "token code": _uid(),
             "token color": _uid(),
             "run length": _uid(),
+            # The generic D001 player uses a row counter. It is also present
+            # in BW projects because the hybrid player contains both decoders.
+            "row index": _uid(),
         })
-        if not bw_compact:
-            variable_ids["row index"] = _uid()
         alphabet_list_id = _uid()
         lists[alphabet_list_id] = ["codec alphabet", list(BW_COMPACT_ALPHABET)]
         if bw_compact:
             palette_list_id = _uid()
             lists[palette_list_id] = ["color palette", ["#000000", "#ffffff"]]
-            draw_definition, draw_arg_ids = _build_bw_compact_play_frame_procedure(
+            _bw_definition, bw_arg_ids = _build_bw_compact_play_frame_procedure(
                 graph, variable_ids, alphabet_list_id, palette_list_id, top_y=30
+            )
+            _compact_definition, compact_arg_ids = _build_compact_play_frame_procedure(
+                graph, variable_ids, alphabet_list_id, top_y=-260
+            )
+            draw_definition, draw_arg_ids = _build_bw_hybrid_wrapper(
+                graph, bw_arg_ids, compact_arg_ids, top_y=280
             )
         else:
             draw_definition, draw_arg_ids = _build_compact_play_frame_procedure(
@@ -3746,8 +3815,7 @@ def _make_project(
             variable_ids["token color"]: ["token color", 0],
             variable_ids["run length"]: ["run length", 1],
         })
-        if not bw_compact:
-            stage["variables"][variable_ids["row index"]] = ["row index", 0]
+        stage["variables"][variable_ids["row index"]] = ["row index", 0]
     else:
         stage["variables"].update({
             variable_ids["encode progress"]: ["encode progress", 0],
@@ -4012,9 +4080,9 @@ def build_pen_sb3(
                 pixel_size=pixel_size_x,
                 fps=fps,
                 loop=loop,
-                # BW now uses the shared F001/D001 delta player. The
-                # legacy B001 decoder is retained for backward compatibility.
-                bw_compact=False,
+                # BW uses its compact B001 full-frame player and the shared
+                # D001 player through a small header-based dispatch procedure.
+                bw_compact=(palette == "bw"),
                 compact_codec=True,
                 color_palette=color_palette_hex,
             )
