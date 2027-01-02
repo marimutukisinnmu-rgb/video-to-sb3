@@ -663,7 +663,7 @@ class BWCompactEncodingTests(unittest.TestCase):
         legacy = encode_pen_frame(rgb, 240, 1, palette="bw", scale=1)
         self.assertLess(len(compact), len(legacy) // 2)
 
-    def test_bw_hybrid_uses_b001_keyframe_and_d001_for_sparse_changes(self):
+    def test_bw_hybrid_uses_b001_keyframe_and_d002_for_sparse_changes(self):
         rows = [[0, 1] * 120 for _ in range(4)]
         changed = [row.copy() for row in rows]
         changed[0][120] = 1 - changed[0][120]
