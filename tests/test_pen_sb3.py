@@ -663,7 +663,7 @@ class BWCompactEncodingTests(unittest.TestCase):
         legacy = encode_pen_frame(rgb, 240, 1, palette="bw", scale=1)
         self.assertLess(len(compact), len(legacy) // 2)
 
-    def test_bw_temporal_delta_round_trip_uses_previous_frame(self):
+    def test_bw_hybrid_uses_b001_keyframe_and_d001_for_sparse_changes(self):
         rows = [[0, 1] * 120 for _ in range(4)]
         changed = [row.copy() for row in rows]
         changed[0][120] = 1 - changed[0][120]
@@ -673,7 +673,10 @@ class BWCompactEncodingTests(unittest.TestCase):
             self.make_bw_rgb(rows), width, len(rows),
             palette="bw", scale=1, force_keyframe=True,
         )
-        self.assertTrue(keyframe.startswith("F001"))
+        self.assertTrue(keyframe.startswith("B001"))
+        decoded_key, is_key = decode_pen_frame_record(keyframe, width, len(rows))
+        self.assertTrue(is_key)
+        self.assertEqual(decoded_key, rows)
 
         delta, current_rows = encode_pen_frame_record(
             self.make_bw_rgb(changed), width, len(changed),
@@ -686,6 +689,26 @@ class BWCompactEncodingTests(unittest.TestCase):
         self.assertFalse(is_keyframe)
         self.assertEqual(decoded, changed)
         self.assertEqual(current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows, changed)
+
+    def test_bw_hybrid_falls_back_to_b001_for_dense_changes(self):
+        rows = [[0, 1] * 120 for _ in range(4)]
+        inverted = [[1 - value for value in row] for row in rows]
+        width = len(rows[0])
+        _first, previous_rows = encode_pen_frame_record(
+            self.make_bw_rgb(rows), width, len(rows), palette="bw", scale=1
+        )
+        full, current_rows = encode_pen_frame_record(
+            self.make_bw_rgb(inverted), width, len(rows), palette="bw",
+            scale=1, previous_rows=previous_rows,
+        )
+        self.assertTrue(full.startswith("B001"))
+        decoded, is_keyframe = decode_pen_frame_record(full, width, len(rows))
+        self.assertTrue(is_keyframe)
+        self.assertEqual(decoded, inverted)
+        self.assertEqual(
+            current_rows.tolist() if hasattr(current_rows, "tolist") else current_rows,
+            inverted,
+        )
 
 class PenSB3BuilderTests(unittest.TestCase):
     def make_vtsb3(
@@ -772,7 +795,7 @@ class PenSB3BuilderTests(unittest.TestCase):
             _validate_project(project, 3)
             self.assertGreater(result.encoded_data_bytes, 0)
 
-    def test_bw_build_uses_temporal_delta_codec_and_native_player(self):
+    def test_bw_build_uses_hybrid_codec_and_both_native_players(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "bw.vtsb3"
@@ -787,14 +810,25 @@ class PenSB3BuilderTests(unittest.TestCase):
             list_entries = list(stage["lists"].values())
             video_entry = next(item for item in list_entries if item[0] == "video data")
             alphabet_entry = next(item for item in list_entries if item[0] == "codec alphabet")
+            palette_entry = next(item for item in list_entries if item[0] == "color palette")
             self.assertEqual(alphabet_entry[1], list(BW_COMPACT_ALPHABET))
+            self.assertEqual(palette_entry[1], ["#000000", "#ffffff"])
             self.assertEqual(len(video_entry[1]), 3)
-            self.assertTrue(video_entry[1][0].startswith("F001"))
+            self.assertTrue(video_entry[1][0].startswith("B001"))
             self.assertTrue(video_entry[1][1].startswith("D001"))
-            self.assertNotIn("color palette", {item[0] for item in list_entries})
+            self.assertTrue(video_entry[1][2].startswith(("B001", "D001")))
             opcodes = {block["opcode"] for block in sprite["blocks"].values()}
             self.assertIn("data_itemnumoflist", opcodes)
+            self.assertIn("data_itemoflist", opcodes)
             self.assertIn("operator_mathop", opcodes)
+            proccodes = {
+                block.get("mutation", {}).get("proccode")
+                for block in sprite["blocks"].values()
+                if block.get("opcode") == "procedures_prototype"
+            }
+            self.assertIn("draw B001 frame width %s height %s pixel %s code %s", proccodes)
+            self.assertIn("draw compact frame width %s height %s pixel %s code %s", proccodes)
+            self.assertIn("draw frame width %s height %s pixel %s code %s", proccodes)
             self.assertEqual(result.palette, "bw")
             _validate_project(project, 3)
 
