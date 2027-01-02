@@ -1898,6 +1898,50 @@ def _build_compact_play_frame_procedure(
     )
     row_progress_reset = set_var(row_loop, "row progress", _num(0))
 
+    # D002 reserves token code 35 at the start of a row to mean that the
+    # entire row is identical to the previous frame. Consume it and let the
+    # ordinary row-end motion advance to the next scanline without painting.
+    row_delta_version_if = graph.add(
+        "control_if", parent=row_progress_reset,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    code_version_char = graph.reporter(
+        "operator_letter_of", row_delta_version_if,
+        inputs={
+            "STRING": _reporter_input(_arg(graph, row_delta_version_if, "code"), 10, ""),
+            "LETTER": _num(4),
+        },
+    )
+    is_d002 = graph.reporter(
+        "operator_equals", row_delta_version_if,
+        inputs={"OPERAND1": _reporter_input(code_version_char, 10, "1"),
+                "OPERAND2": _num("2", 10)},
+    )
+    graph.data[row_delta_version_if]["inputs"]["CONDITION"] = [2, is_d002]
+    row_marker_if = graph.add(
+        "control_if", parent=row_delta_version_if,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    row_marker_value = alphabet_index(
+        row_marker_if, variable(row_marker_if, "encode progress")
+    )
+    is_row_marker = graph.reporter(
+        "operator_equals", row_marker_if,
+        inputs={"OPERAND1": _reporter_input(row_marker_value),
+                "OPERAND2": _num(BW_DELTA_ROW_SKIP)},
+    )
+    graph.data[row_marker_if]["inputs"]["CONDITION"] = [2, is_row_marker]
+    consume_row_marker = change_var(
+        row_marker_if, "encode progress", _num(1)
+    )
+    mark_row_complete = set_var(
+        consume_row_marker, "row progress",
+        _reporter_input(_arg(graph, consume_row_marker, "width"), 4, "1"),
+    )
+    graph.chain(consume_row_marker, [mark_row_complete])
+    graph.substack(row_marker_if, "SUBSTACK", consume_row_marker)
+    graph.substack(row_delta_version_if, "SUBSTACK", row_marker_if)
+
     row_repeat_until = graph.add("control_repeat_until", parent=row_progress_reset)
     row_complete = graph.reporter(
         "operator_equals", row_repeat_until,
@@ -2167,7 +2211,7 @@ def _build_compact_play_frame_procedure(
     row_index_add = change_var(row_repeat_until, "row index", _num(1))
 
     graph.substack(row_loop, "SUBSTACK", row_progress_reset)
-    graph.chain(row_progress_reset, [row_repeat_until])
+    graph.chain(row_progress_reset, [row_delta_version_if, row_repeat_until])
     graph.chain(row_repeat_until, [reset_x, move_down, row_index_add])
     graph.chain(goto, [row_loop])
     graph.chain(row_index_set, [goto])
@@ -3423,7 +3467,7 @@ def _build_bw_hybrid_wrapper(
     *,
     top_y: int,
 ) -> tuple[str, list[str]]:
-    """Dispatch B001 keyframes to the BW player and D001 deltas to the compact player."""
+    """Dispatch B001, R002 and temporal-delta records to their native players."""
     definition, _prototype, arg_ids = _add_procedure_header(
         graph, "draw frame width %s height %s pixel %s code %s",
         ["width", "height", "pixel", "code"], warp=True, top_level=True,
@@ -3474,9 +3518,31 @@ def _build_bw_hybrid_wrapper(
         compact_arg_ids,
     )
     graph.substack(dispatch, "SUBSTACK", bw_call)
-    graph.substack(dispatch, "SUBSTACK2", compact_call)
+
+    # R002 means the previous frame is already displayed; intentionally do
+    # nothing. All other non-B001 records go to the compact delta player.
+    repeat_if = graph.add(
+        "control_if_else", parent=dispatch,
+        inputs={"CONDITION": [2, "pending"]},
+    )
+    repeat_char = graph.reporter(
+        "operator_letter_of", repeat_if,
+        inputs={
+            "STRING": _reporter_input(_arg(graph, repeat_if, "code"), 10, ""),
+            "LETTER": _num(1),
+        },
+    )
+    is_repeat = graph.reporter(
+        "operator_equals", repeat_if,
+        inputs={"OPERAND1": _reporter_input(repeat_char, 10, "R"),
+                "OPERAND2": _num("R", 10)},
+    )
+    graph.data[repeat_if]["inputs"]["CONDITION"] = [2, is_repeat]
+    graph.substack(repeat_if, "SUBSTACK2", compact_call)
+    graph.substack(dispatch, "SUBSTACK2", repeat_if)
     graph.chain(definition, [dispatch])
     return definition, arg_ids
+
 
 
 def _build_main_script(
