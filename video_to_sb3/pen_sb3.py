@@ -1067,8 +1067,9 @@ def encode_pen_frame_record(
     """Encode a full or temporal-delta Pen frame using the selected compact codec.
 
     color16 writes C017/E017 variable-length runs with an adaptive 16-color
-    palette. C016/E016 records remain readable. The legacy three-tone/ordered
-    path uses F001/D001, and bw uses B001.
+    palette. C016/E016 records remain readable. Three-tone, ordered, and new
+    BW output use F001/D001 temporal-delta records; legacy B001 BW records
+    remain readable for backward compatibility.
     """
 
     if palette == "color16":
