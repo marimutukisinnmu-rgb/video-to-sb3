@@ -35,6 +35,7 @@ BW_COMPACT_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&'()*+,-./:;<=>?@
 COLOR16_COUNT = 16
 COLOR16_ESCAPE = 34
 COLOR16_SKIP = 16
+BW_DELTA_ROW_SKIP = 35
 COLOR16_PACKED = 17
 COLOR16_PACKED_1BIT = 18
 COLOR16_PACKED_2BIT = 19
@@ -983,6 +984,32 @@ def _encode_compact_palette_rows(
     return "".join(encoded)
 
 
+def _encode_bw_delta_rows(
+    rows: Any,
+    width: int,
+    height: int,
+    previous_rows: Any,
+) -> str:
+    """Encode BW deltas, using one reserved symbol for each unchanged row."""
+    symbols = BW_COMPACT_ALPHABET
+    encoded: list[str] = []
+    for y in range(height):
+        current = rows[y].tolist() if hasattr(rows[y], "tolist") else rows[y]
+        previous = (
+            previous_rows[y].tolist()
+            if hasattr(previous_rows[y], "tolist") else previous_rows[y]
+        )
+        if all(int(current[x]) == int(previous[x]) for x in range(width)):
+            # Token 2 is impossible in a 2-color BW delta, so its 3-pixel
+            # code is reserved as a one-symbol whole-row copy instruction.
+            encoded.append(symbols[BW_DELTA_ROW_SKIP])
+        else:
+            encoded.append(_encode_compact_palette_rows(
+                [rows[y]], width, previous_rows=[previous_rows[y]]
+            ))
+    return "".join(encoded)
+
+
 def _decode_compact_palette_frame(
     code: str,
     width: int,
@@ -991,7 +1018,8 @@ def _decode_compact_palette_frame(
 ) -> tuple[list[list[int]], bool]:
     """Decode F001/D001 compact palette records."""
     is_keyframe = code.startswith("F001")
-    if not is_keyframe and not code.startswith("D001"):
+    is_bw_delta = code.startswith("D002")
+    if not is_keyframe and not code.startswith(("D001", "D002")):
         raise PenSB3Error("コンパクトRLEのヘッダーがありません。")
     if not is_keyframe and (
         previous_rows is None or len(previous_rows) != height
@@ -1020,6 +1048,13 @@ def _decode_compact_palette_frame(
 
     decoded: list[list[int]] = []
     for y in range(height):
+        if (
+            is_bw_delta and pos < len(body)
+            and lookup.get(body[pos]) == BW_DELTA_ROW_SKIP
+        ):
+            pos += 1
+            decoded.append([int(value) for value in previous_rows[y]])
+            continue
         pixels: list[int] = []
         while len(pixels) < width:
             token_code = read_symbol()
@@ -1120,11 +1155,17 @@ def encode_pen_frame_record(
             raise PenSB3Error("差分元フレームのサイズが一致しません。")
         full_body = _encode_bw_compact_rows(rows, out_width, out_height)
         if previous_rows is not None and not force_keyframe:
-            delta_body = _encode_compact_palette_rows(
-                rows, out_width, previous_rows=previous_rows
+            identical = all(
+                all(int(rows[y][x]) == int(previous_rows[y][x]) for x in range(out_width))
+                for y in range(out_height)
+            )
+            if identical:
+                return "R002", rows
+            delta_body = _encode_bw_delta_rows(
+                rows, out_width, out_height, previous_rows
             )
             if len(delta_body) < len(full_body):
-                return "D001" + delta_body, rows
+                return "D002" + delta_body, rows
         return "B001" + full_body, rows
     if previous_rows is not None:
         if len(previous_rows) != out_height:
@@ -1180,10 +1221,18 @@ def decode_pen_frame_record(
         return _decode_color16_frame_record(code, width, height, previous_rows)
     if code.startswith("B001"):
         return _decode_bw_compact_frame(code, width, height), True
-    if code.startswith(("F001", "D001")):
+    if code.startswith(("F001", "D001", "D002")):
         return _decode_compact_palette_frame(
             code, width, height, previous_rows
         )
+    if code.startswith("R002"):
+        if code != "R002":
+            raise PenSB3Error("同一BWフレーム参照レコードに余分なデータがあります。")
+        if previous_rows is None or len(previous_rows) != height or any(
+            len(row) != width for row in previous_rows
+        ):
+            raise PenSB3Error("同一BWフレームを復元するには直前フレームが必要です。")
+        return [[int(value) for value in row] for row in previous_rows], False
     if not code.startswith(("F000", "D000")):
         return decode_pen_frame(code, width, height), True
 
